@@ -573,49 +573,26 @@ async def bsk_session(self, event: AstrMessageEvent, **kwargs):
 **反向说明（本插件比 DSH 弱、且短期内不打算补的）**：上面第 3 行属于功能性缺口；
 第 4 行属于展示层缺口，**不影响工具功能的等价性**。
 
-### D11：`bsk_debug` 的按需加载（`lazy_debug_tool`）—— 改**当轮** `req.func_tool`
+### D11：`bsk_debug` 的静态确定性注册与 KV-Cache 保护（v0.3.3 演进）
 
-`bsk_debug` 的 schema 有 4431 字符（24 个 action 的参数说明），而绝大多数对话并不调试网络。
-所以默认（`lazy_debug_tool=true`）不把它注册给模型，改由常驻的小工具 `bsk_load_tools`
-在模型真的需要调试时把它加载进来。
+在 v0.3.0–v0.3.2 中，`lazy_debug_tool=true` 曾把 `bsk_debug` 在启动期置为 `active=False`，
+并由 `bsk_load_tools` 在工具轮中途执行 `req.func_tool.add_tool(tool)` 临时插入。实测发现该机制存在两项架构缺陷：
 
-**完整链路**（行号为本机 AstrBot 4.28.1 源码实测）：
+1. **破坏大模型 KV / 前缀缓存**：在多步工具循环中途修改 `req.func_tool` 会直接改变发给 LLM 的顶层
+   `tools` 数组，导致整段长对话的系统提示词、工具列表与历史消息缓存当场失效，重算成本远超静态保留一个工具的开销；
+2. **与 AstrBot `deferred_tool_search` 不兼容**：AstrBot 4.30+ 的延迟工具模式在轮前冻结
+   `DeferredToolSession`（仅索引 `active=True` 的工具），`active=False` 会把 `bsk_debug` 彻底排除在
+   `astrbot_tool_search` / `astrbot_invoke_tool` 之外，且轮中改写 `req.func_tool` 不会更新已冻结的会话索引。
 
-| 位置 | 做什么 |
-|---|---|
-| `astr_main_agent.py:1547` | `event.set_extra("provider_request", req)` —— 把**同一个** `ProviderRequest` 对象存进事件 extra |
-| `astr_main_agent.py:1753` | `agent_runner.reset(request=req, ...)` —— 同一个对象又交给 runner |
-| `runners/tool_loop_agent_runner.py:234` | `self.req = request` |
-| `runners/tool_loop_agent_runner.py:504-506` | `payload = { ... "func_tool": self._func_tool_for_provider(), ... }` |
-| `runners/tool_loop_agent_runner.py:678` | `return self.req.func_tool` —— **每步现读**，不是初始化时的快照 |
-| `runners/tool_loop_agent_runner.py:1096` | 主循环 `while not self.done() and step_count < max_step:` |
+自 **v0.3.3** 起改为**静态确定性注册**：
 
-三条要点：
-
-1. **handler 里改 `req.func_tool`，同一轮的下一步就生效。** `bsk_load_tools` 的 handler 用
-   `event.get_extra("provider_request")` 取回那个对象，把 `bsk_debug` 的 `FunctionTool`
-   加进它的 `func_tool`；runner 下一步构造 payload 时现读 `self.req.func_tool`，于是**下一次**
-   LLM 请求就带上了 `bsk_debug`。不需要等下一轮对话，也不需要任何框架 hook。
-2. **不会污染别的会话。** `ProviderRequest` 是每轮请求新建的，`func_tool` 是该请求私有的；
-   用户的下一条消息会重新构造请求，`bsk_debug` 自然回到未加载状态 —— 这正是要的语义
-   （"只在当前这轮有效"）。所以**只**往 `req.func_tool` 里加东西，绝不碰全局 `active`。
-3. **为什么用全局 `active=False` + 当轮加载，而不是一直开着。** `bsk_debug` 在
-   `lazy_debug_tool=true` 时是 `active=False` 的；`ToolSet` 的三个 schema 序列化器都不按
-   `active` 过滤，`llm_tools.get_func` 对未激活的同名工具也会退化返回一个 —— 所以"加进当轮
-   `req.func_tool`"就等于对它**临时激活一轮**。全局关掉是为了"不默认付那 4431 字符"，
-   当轮加进去是为了"要用时能用"，两者不在一个层次上。设置 `active` 用的是直接赋值而不是
-   框架的 `deactivate_llm_tool_async`，理由与旧工具开关相同（§5 D9）：后者会写**持久化**的
-   全局配置，卸载插件也带不走。
-
-**为什么加载入口必须是另一个工具**：不能把"加载"做成 `bsk_debug` 自己的一个参数 ——
-那是循环依赖，模型得先"看见" `bsk_debug` 才能传参给它。所以入口只能是另一个**常驻**的
-小工具（181 字符的 schema），它自己不操作浏览器，只负责把大工具加进当轮请求。
-
-**一个已知边界**（源码阅读，未实测）：AstrBot 还有 `tool_schema_mode="skills_like"` 模式，
-该模式下 runner 初始化时会把 `self.req.func_tool` **替换**成一份轻量工具集
-（`runners/tool_loop_agent_runner.py:298-306`）。加载逻辑作用在同一个 `self.req.func_tool`
-对象上，所以 `bsk_debug` 会带着**完整 schema** 进入当轮请求 —— 功能上没问题，只是这一个
-工具不吃轻量化省下的 token。默认模式是 `full`，不走这条路径。
+- `initialize()` 始终保持 `bsk_debug` 静态注册（`active=True`），不再停用它；
+- 在 AstrBot `tool_schema_mode="deferred_tool_search"` 模式下，`bsk_debug` 静态归属延迟索引池，
+  平时在 wire `tools` 前缀中占 **0 字节**，模型通过 `astrbot_tool_search` / `astrbot_invoke_tool` 按需发现与调用，
+  全程零 `tools` 前缀变更；
+- 在常规模式下，`bsk_debug` 自首轮起静态存在，整段会话 `tools` 前缀保持字节稳定可缓存；
+- `bsk_load_tools` 保留为纯只读引导入口（绝不触碰 `req.func_tool`），调用时返回适配当前模式的 `bsk_debug` 用法说明；
+- `lazy_debug_tool` 保留在配置 schema 中以维持向后兼容。
 
 ### D12：可恢复启动（`enable_request_id`）—— 写前落盘的一次性令牌
 
