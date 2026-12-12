@@ -13,14 +13,15 @@ desc: |
   悬停、滚动、聚焦、输入、下拉选择、按键等 9 种交互；bsk_tabs 管理标签页 —— 列出、新建、切换、
   关闭，还能把你已经打开的那个标签页"借用"给机器人操作，用完归还（6 个）；bsk_assist 按手机 /
   平板等内置设备规格模拟显示、缩放窗口，以及让机器人在页面上直接向你求助（例如需要你手动扫码或
-  输入验证码时）（3 个）；bsk_load_tools 只负责按需加载调试工具（1 个）。
-  bsk_debug 默认按需加载：它那 24 个动作一开始不在模型的工具列表里，模型需要调试时会先调用常驻的
-  小工具 bsk_load_tools 把它加载进来，然后才能用；加载只在当前这一轮对话里有效，下一条消息又回到
-  未加载状态。旧版 8 个单动作工具也仍然保留，但默认只注册其中常用的 4 个（bsk_screenshot 截图、
+  输入验证码时）（3 个）；bsk_load_tools 提供只读调试指引（1 个）。
+  bsk_debug 采用启动期静态注册（保护大模型 KV 前缀缓存，不在对话中途动态改写工具列表）：在启用
+  AstrBot 延迟工具发现（deferred_tool_search）时，bsk_debug 静态位于延迟索引池中、平时不占线协议
+  工具前缀，可通过 astrbot_tool_search / astrbot_invoke_tool 零缓存开销发现与调用；bsk_load_tools
+  作为只读指引工具保留。旧版 8 个单动作工具也仍然保留，但默认只注册其中常用的 4 个（bsk_screenshot 截图、
   bsk_close 关会话、bsk_status 环境诊断、bsk_logs 读日志）；另外 3 个（bsk_open / bsk_read / bsk_act）
   都有等价的新工具，默认不再注册，仍在用旧写法的用户可以打开 legacy_fringe_tools 找回它们，也可以
-  关掉 legacy_tools 一次停用全部 8 个。综合以上取舍，插件默认只向模型注册 12 个工具（全部打开时为
-  16 个，每轮对话要多带约 6900 字符的工具说明）。
+  关掉 legacy_tools 一次停用全部 8 个。综合以上取舍，插件默认向模型静态注册 13 个工具（全部打开时为
+  16 个）。
 
   【前置条件】使用前必须自己准备好这三样，插件不会替你安装：
   1. 已安装 bsk 命令行工具（本插件不附带、不捆绑它的任何二进制文件）；
@@ -44,5 +45,5 @@ desc: |
   LICENSE-AGPL，双许可声明与理由见 README 第 12 节。
 author: JosephTian876
 repo: https://github.com/JosephTian876/astrbot_plugin_bsk_browser
-version: 0.3.2
+version: 0.3.3
 astrbot_version: ">=4.16"

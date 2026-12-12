@@ -122,16 +122,15 @@ async def main() -> int:
     missing = [n for n in NEW if n not in bound]
     record("8 个新工具全部注册", not missing, f"缺少：{missing}")
 
-    # 这一项查的是**模型能看到什么**：默认 lazy_debug_tool=true，
-    # bsk_debug 虽然还挂在注册表里（handler 仍可被直接调用），但对模型不可见。
+    # 这一项查的是**模型能看到什么**：自 v0.3.3 起 bsk_debug 静态注册以保护 KV 缓存。
     active = {
         tool.name
         for tool in llm_tools.func_list
         if tool.name.startswith("bsk_") and getattr(tool, "active", True)
     }
     record(
-        "默认配置下模型看不到 bsk_debug",
-        "bsk_debug" not in active,
+        "默认配置下 bsk_debug 静态注册（active）",
+        "bsk_debug" in active,
         f"active 的新工具：{sorted(n for n in active if n in NEW)}",
     )
     record(

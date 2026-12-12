@@ -4,6 +4,17 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.3] - 2026-12-12
+
+KV 前缀缓存稳定性补丁版：消除 `bsk_load_tools` 在多步工具循环中途改写 `req.func_tool` 导致的 LLM Prompt/KV 前缀缓存击穿，使 `bsk_debug` 采用启动期静态确定性注册并原生兼容 AstrBot `deferred_tool_search`。**没有破坏性变更，无需修改任何现有配置项。**
+
+### 修复
+
+- **消除工具轮内中途插入 `bsk_debug` 导致的 KV 前缀缓存失效（`main.py`）**：
+  - `initialize()` 不再将 `bsk_debug` 置为 `active=False`，改为启动期静态确定性注册，保证每轮请求的 `tools` 前缀稳定不变，同时使 `bsk_debug` 在 AstrBot `tool_schema_mode="deferred_tool_search"` 下原生进入延迟工具索引池（常规对话零线协议工具前缀开销，可经 `astrbot_tool_search` / `astrbot_invoke_tool` 发现与调用）；
+  - `bsk_load_tools` 改为纯只读引导工具，按当前会话 UMO 自动探测宿主 `tool_schema_mode`（按优先级兼容 AstrBot 4.30+ `agent.config.misc.tool_schema_mode`、`agent_runner.config.misc.tool_schema_mode` 与旧版 `provider_settings.tool_schema_mode`）并返回对应的 `bsk_debug` 动作与调用指引，绝不修改 `req.func_tool`；
+  - 保留 `lazy_debug_tool` 配置项向后兼容（更新说明文案，不破坏现有用户配置），并新增 `tests/test_kv_cache_static_tools.py` 锁定零轮中 `func_tool` 变更与 `DeferredToolSession` 集成不变式。
+
 ## [0.3.2] - 2026-11-27
 
 兼容与稳定性补丁版：完整适配腾讯 BrowserSkill `bsk 0.4.x / 0.5.0` 的协作控制协议与细粒度错误码，

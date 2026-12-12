@@ -183,75 +183,54 @@ async def main() -> int:
     print("=" * 74)
 
     # ------------------------------------------------------------------
-    print("\n--- 1. lazy_debug_tool=true（默认）：模型看不到 bsk_debug ---")
+    print("\n--- 1. 默认配置：bsk_debug 静态注册（KV 缓存安全）---")
     plugin, _module, bound = await boot(dict(base))
     all_names, active = registry_snapshot()
     print(f"    注册表里全部 bsk_ 工具（{len(all_names)}）：{sorted(all_names)}")
     print(f"    其中 active 的（模型可见，{len(active)}）：{sorted(active)}")
 
-    record("1.1 bsk_debug 仍在注册表里（handler 可被直接调用）",
-           "bsk_debug" in all_names, "")
-    record("1.2 但它不是 active —— 模型看不到它",
-           "bsk_debug" not in active, f"active：{sorted(active)}")
-    record("1.3 bsk_load_tools 常驻且 active",
+    record("1.1 bsk_debug 在注册表里且静态 active",
+           "bsk_debug" in all_names and "bsk_debug" in active, f"active：{sorted(active)}")
+    record("1.2 bsk_load_tools 常驻且 active",
            "bsk_load_tools" in active, "")
 
     toolset = build_request_toolset()
     names_now = set(toolset.names())
-    record("1.4 默认工具集里没有 bsk_debug",
-           "bsk_debug" not in names_now, f"工具集（{len(names_now)}）：{sorted(names_now)}")
-    record("1.5 默认工具集里有 bsk_load_tools",
+    record("1.3 默认工具集静态包含 bsk_debug",
+           "bsk_debug" in names_now, f"工具集（{len(names_now)}）：{sorted(names_now)}")
+    record("1.4 默认工具集包含 bsk_load_tools",
            "bsk_load_tools" in names_now, "")
 
     sizes_before = payload_sizes(toolset)
-    print(f"    默认工具块体积：{sizes_before}")
+    print(f"    调用 bsk_load_tools 前工具块体积：{sizes_before}")
 
     # ------------------------------------------------------------------
-    print("\n--- 2. 调 bsk_load_tools 之后，本轮 req.func_tool 里有了 bsk_debug ---")
-    from astrbot.core.agent.tool import ToolSet
+    print("\n--- 2. 调 bsk_load_tools 后，req.func_tool 字节不变（绝不轮中改写工具集）---")
     from astrbot.core.provider.entities import ProviderRequest
 
     event = make_event()
     req = ProviderRequest()
     req.session_id = "lazydebug-session"
     req.func_tool = build_request_toolset()
-    # 这一步就是 astr_main_agent 在线路上做的那件事（同一个 req 对象）。
+    snapshot_before = [t.name for t in req.func_tool.tools]
     event.set_extra("provider_request", req)
     record("2.0 事件能带出同一个 ProviderRequest 对象",
            event.get_extra("provider_request") is req, "")
 
     r = await call_tool(bound["bsk_load_tools"], event, action="debug")
     print(f"    bsk_load_tools 回执：{r.replace(chr(10), ' ')[:150]}")
-    record("2.1 bsk_load_tools 报告已加载", "已加载" in r, r.replace("\n", " ")[:110])
+    record("2.1 bsk_load_tools 返回静态就绪指引", "bsk_debug" in r and "静态注册" in r, r.replace("\n", " ")[:110])
 
-    got = req.func_tool.get_tool("bsk_debug")
-    record("2.2 req.func_tool 里出现了 bsk_debug", got is not None,
-           f"当前：{sorted(req.func_tool.names())}")
-    record("2.3 加进去的就是注册表里那个对象（同一个 handler）",
-           got is not None and got.handler is not None, "")
-    record("2.4 加进去的工具带着完整 schema（28 个参数）",
-           got is not None and len((got.parameters or {}).get("properties", {})) == 28,
-           f"参数数：{len((got.parameters or {}).get('properties', {})) if got else 0}")
-
-    next_payload = req.func_tool.openai_schema()
-    payload_names = {d["function"]["name"] for d in next_payload}
-    record("2.5 下一次 provider 载荷里出现 bsk_debug",
-           "bsk_debug" in payload_names, f"载荷共 {len(payload_names)} 个工具")
+    snapshot_after = [t.name for t in req.func_tool.tools]
     sizes_after = payload_sizes(req.func_tool)
-    print(f"    加载后的工具块体积：{sizes_after}")
-    print(f"    本轮多付：{ {k: sizes_after[k] - sizes_before[k] for k in sizes_after} }")
+    record("2.2 req.func_tool 工具清单与顺序完全未变", snapshot_after == snapshot_before,
+           f"before={len(snapshot_before)} after={len(snapshot_after)}")
+    record("2.3 序列化工具块体积完全不变（KV 前缀零抖动）", sizes_after == sizes_before,
+           f"before={sizes_before} after={sizes_after}")
 
-    # 负向：加载只对**这一个** req 生效。
-    fresh = build_request_toolset()
-    record("2.6 重新构造的请求里仍然没有 bsk_debug（没有全局污染）",
-           "bsk_debug" not in set(fresh.names()), f"工具集：{sorted(fresh.names())}")
-    _, active_after = registry_snapshot()
-    record("2.7 注册表的 active 状态没被改动",
-           "bsk_debug" not in active_after, f"active：{sorted(active_after)}")
-
-    # 幂等：再调一次不该出错、也不该出现重复项。
+    # 重复调用幂等且仍不改动 req.func_tool。
     await call_tool(bound["bsk_load_tools"], event, action="debug")
-    record("2.8 重复加载是幂等的（工具不重复）",
+    record("2.4 重复调用保持幂等且零重复",
            req.func_tool.names().count("bsk_debug") == 1,
            f"出现 {req.func_tool.names().count('bsk_debug')} 次")
 
@@ -307,11 +286,11 @@ async def main() -> int:
     await plugin2.terminate()
 
     # ------------------------------------------------------------------
-    print("\n--- 5. 两组配置的体积差 ---")
+    print("\n--- 5. 两组配置工具块体积完全一致（静态注册，零漂移）---")
     delta = {k: sizes_always[k] - sizes_before[k] for k in sizes_before}
-    print(f"    按需加载省下：{delta}")
-    record("5.1 按需加载确实省下 bsk_debug 那一份（三列都为正）",
-           all(v > 0 for v in delta.values()), f"{delta}")
+    print(f"    体积差：{delta}")
+    record("5.1 lazy_debug_tool True/False 两种配置下工具块完全一致",
+           all(v == 0 for v in delta.values()), f"{delta}")
 
     failed = [n for n, ok, _ in RESULTS if not ok]
     print("\n" + "=" * 74)

@@ -156,8 +156,8 @@ async def observe(config: dict) -> set[str]:
 def check_group(
     label: str, got: set[str], *, expect_legacy: bool, expect_fringe: bool
 ) -> None:
-    """核对一种组合的注册结果：总数 + 逐个名字。"""
-    expected = set(NEW_TOOLS) - set(LAZY_TOOLS)
+    """核对一种组合的注册结果：总数 + 逐个名字（v0.3.3 起 8 个新工具均静态注册）。"""
+    expected = set(NEW_TOOLS)
     if expect_legacy:
         expected |= set(CORE_TOOLS)
         if expect_fringe:
@@ -171,8 +171,8 @@ def check_group(
     )
     # 逐组单独报，失败时能一眼看出是哪一组的问题。
     record(
-        f"{label}：常驻新工具齐全（8 个减去按需加载的 {len(LAZY_TOOLS)} 个）",
-        (set(NEW_TOOLS) - set(LAZY_TOOLS)) <= got,
+        f"{label}：8 个新工具全部静态注册",
+        set(NEW_TOOLS) <= got,
         f"缺 {sorted((set(NEW_TOOLS) - set(LAZY_TOOLS)) - got)}",
     )
     record(
@@ -241,8 +241,8 @@ async def main() -> int:
         }
     )
     record(
-        "6.1 enable_evaluate=true 时仍是 15 个（注册期不变）",
-        len(got) == 15,
+        "6.1 enable_evaluate=true 时仍是 16 个（注册期不变）",
+        len(got) == 16,
         f"实际 {len(got)} 个",
     )
     record(
@@ -251,7 +251,7 @@ async def main() -> int:
         "",
     )
 
-    print("\n--- 7. lazy_debug_tool=false → bsk_debug 回到注册表 ---")
+    print("\n--- 7. lazy_debug_tool=false → bsk_debug 同样静态注册 ---")
     got = await observe({**base, "lazy_debug_tool": False})
     print(f"    实际注册：{sorted(got)}")
     record(
@@ -260,17 +260,17 @@ async def main() -> int:
         f"实际 {'在' if 'bsk_debug' in got else '不在'}",
     )
     record(
-        "7.2 lazy_debug_tool=false 时 bsk_load_tools 仍注册（它无害）",
+        "7.2 lazy_debug_tool=false 时 bsk_load_tools 仍注册（只读指引）",
         "bsk_load_tools" in got,
         f"实际 {'在' if 'bsk_load_tools' in got else '不在'}",
     )
     record(
-        "7.3 lazy_debug_tool=false 时注册数 = 关闭时 + 1",
+        "7.3 lazy_debug_tool=false 时注册数与默认一致（13 个）",
         len(got) == 13,
-        f"实际 {len(got)} 个（默认配置是 12 个：7 新 + 4 core + bsk_evaluate）",
+        f"实际 {len(got)} 个（8 新 + 4 core + bsk_evaluate）",
     )
 
-    print("\n--- 8. lazy_debug_tool=true（显式）→ 与默认一致 ---")
+    print("\n--- 8. lazy_debug_tool=true（显式）→ 与默认一致且 bsk_debug 静态注册 ---")
     explicit = await observe({**base, "lazy_debug_tool": True})
     default = await observe(dict(base))
     record(
@@ -279,8 +279,8 @@ async def main() -> int:
         f"显式 {sorted(explicit)} / 默认 {sorted(default)}",
     )
     record(
-        "8.2 显式 true 时 bsk_debug 不在、bsk_load_tools 在",
-        "bsk_debug" not in explicit and "bsk_load_tools" in explicit,
+        "8.2 显式 true 时 bsk_debug 与 bsk_load_tools 均静态注册",
+        "bsk_debug" in explicit and "bsk_load_tools" in explicit,
         f"bsk_debug={'在' if 'bsk_debug' in explicit else '不在'}，"
         f"bsk_load_tools={'在' if 'bsk_load_tools' in explicit else '不在'}",
     )

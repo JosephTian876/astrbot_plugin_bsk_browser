@@ -133,30 +133,19 @@ DEFAULT_LEGACY_FRINGE_TOOLS = False
 """
 
 DEFAULT_LAZY_DEBUG_TOOL = True
-"""是否把 ``bsk_debug`` 改成**按需加载**（默认 ``True``）。
+"""``bsk_debug`` 延迟发现兼容开关（默认 ``True``，KV 缓存安全）。
 
-True（默认）：``bsk_debug`` 在插件加载时被设为**不注册**，模型在工具列表里
-看不到它；需要抓包/网络调试时先调常驻的小工具 ``bsk_load_tools``
-（``action="debug"``），它会把 ``bsk_debug`` 加进**当前这一轮请求**的工具集，
-模型紧接着就能用。加载只对当前这一轮有效，下一条用户消息会重新构造请求、
-``bsk_debug`` 又回到"未加载"状态 —— 这正是想要的语义：不常用的大工具
-只在真正要用它的那一轮付费。
+自 v0.3.3 起，为杜绝在多步工具循环中途修改 ``req.func_tool`` 击穿大模型 KV
+前缀缓存，``bsk_debug`` 始终在启动期保持静态注册（``active=True``），
+不再在 ``initialize()`` 停用后由 ``bsk_load_tools`` 轮中注入：
 
-为什么默认开：``bsk_debug`` 是 24 个 action、28 个参数的大工具，光是它的
-JSON Schema 就有 4431 字符，而绝大多数对话根本不调试网络。这几千字符是
-**每一轮请求**都要付的固定开销；改用按需加载后，它只在真正要用的那一轮出现，
-代价只是一次 ``bsk_load_tools`` 调用。
+- 在 AstrBot 启用 ``deferred_tool_search`` 时，``bsk_debug`` 静态位于框架的
+  延迟工具索引池中、常规对话零线协议开销，模型可经 ``astrbot_tool_search`` /
+  ``astrbot_invoke_tool`` 发现与调用；
+- 在常规模式下，``bsk_debug`` 自首轮起静态存在，整段会话工具前缀保持稳定可缓存；
+- ``bsk_load_tools`` 保留为纯只读说明工具，调用时不修改 ``req.func_tool``。
 
-False：``bsk_debug`` 一直注册（与参考实现 BrowserSkill 的行为一致）——
-模型随时能调试，不需要先加载，代价是每一轮请求都带上那 4431 字符。
-什么时候该关掉它：如果你发现模型**经常该调试却不先调** ``bsk_load_tools``
-（例如它直接说"我没有调试工具"），那就说明"先加载"这一步对它是额外的
-认知负担，此时关掉本项更划算。
-
-``bsk_load_tools`` 本身**始终注册**：本项关掉时它依然在，只是没人需要用它
-（它的提示文案无害，而且在模型记得两步流程时仍然能用）。
-
-不受本项影响：其余 7 个工具（含 ``bsk_inspect``）的注册状态。
+本配置项按布尔开关保留解析与向后兼容，不会破坏既有用户的配置文件。
 """
 
 DEFAULT_ENABLE_REQUEST_ID = True
@@ -415,6 +404,37 @@ def read_framework_tool_timeout(config_obj: Any) -> float | None:
         return as_timeout_seconds(node)
     except Exception:  # noqa: BLE001 - 读不到就是"未知"，绝不能影响插件加载
         return None
+
+
+FRAMEWORK_TOOL_SCHEMA_MODE_PATHS: tuple[tuple[str, ...], ...] = (
+    ("agent", "config", "misc", "tool_schema_mode"),
+    ("agent_runner", "config", "misc", "tool_schema_mode"),
+    ("provider_settings", "tool_schema_mode"),
+)
+
+
+def read_framework_tool_schema_mode(config_obj: Any) -> str:
+    """从 AstrBot 主配置/会话配置里读出 ``tool_schema_mode``（兼容 4.30+ 与旧路径）。
+
+    按优先级依次探测：
+    1. ``agent.config.misc.tool_schema_mode``（AstrBot 4.30+ 标准路径）
+    2. ``agent_runner.config.misc.tool_schema_mode``（过渡路径）
+    3. ``provider_settings.tool_schema_mode``（旧版路径）
+
+    同时兼容 dict 与属性访问；读不到或非字符串时返回空字符串，绝不抛异常。
+    """
+    try:
+        for path in FRAMEWORK_TOOL_SCHEMA_MODE_PATHS:
+            node: Any = config_obj
+            for key in path:
+                node = _dig_one_level(node, key)
+                if node is None:
+                    break
+            if isinstance(node, str) and node.strip():
+                return node.strip()
+        return ""
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _dig_one_level(node: Any, key: str) -> Any:
