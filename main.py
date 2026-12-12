@@ -136,12 +136,13 @@ NEW_TOOL_NAMES: tuple[str, ...] = (
     "bsk_assist",
 )
 
-# ``lazy_debug_tool=true`` 时要停用（不注册给模型）的新工具。
+# ``bsk_debug`` 的历史懒加载分组清单。
 #
-# 只有 ``bsk_debug`` 一个：它是"按需加载"这个机制**唯一**的加载对象，
-# ``bsk_load_tools`` 本身必须常驻。这张表与 ``bsk/tools.py`` 的
-# ``LOAD_TOOL_GROUPS`` 是配套的 —— 那个表说"能加载什么"，这张说"加载什么之前
-# 先不要注册"。将来新增一组按需加载的能力时，两处一起改。
+# 自 v0.3.3 起，为避免在工具轮中途改写 ``req.func_tool`` 破坏大模型 KV 前缀缓存，
+# 本表中的工具在启动期保持**静态注册**（``active=True``）：在 AstrBot 启用
+# ``deferred_tool_search`` 时，它们自然位于框架的延迟工具索引池中、平时不占线协议
+# 前缀，可经 ``astrbot_tool_search`` / ``astrbot_invoke_tool`` 零缓存抖动调用；
+# ``bsk_load_tools`` 仅作为只读引导工具返回用法摘要，绝不改动 ``req.func_tool``。
 LAZY_TOOL_NAMES: tuple[str, ...] = ("bsk_debug",)
 
 # 失败回执的中文主语：{工具名: 动词短语}。用于 ``_dispatch`` 拼
@@ -446,6 +447,22 @@ class BskBrowserPlugin(Star):
             return None
         return read_framework_tool_timeout(config_obj)
 
+    def _is_deferred_tool_search_mode(self) -> bool:
+        """探测宿主 AstrBot 当前是否开启了 ``deferred_tool_search`` 工具模式。"""
+        try:
+            getter = getattr(self.context, "get_config", None)
+            if not callable(getter):
+                return False
+            config_obj = getter()
+        except Exception:  # noqa: BLE001
+            return False
+        if not isinstance(config_obj, dict):
+            return False
+        provider_settings = config_obj.get("provider_settings")
+        if not isinstance(provider_settings, dict):
+            return False
+        return str(provider_settings.get("tool_schema_mode") or "").strip() == "deferred_tool_search"
+
     # ------------------------------------------------------------------
     # 生命周期
     # ------------------------------------------------------------------
@@ -520,15 +537,10 @@ class BskBrowserPlugin(Star):
         elif not self.settings.legacy_fringe_tools:
             self._deactivate_legacy_tools(fringe_only=True)
 
-        # 第 8 个工具（bsk_load_tools）负责把 bsk_debug 按需加进当轮请求。
-        # 默认开启时 bsk_debug 一开始不注册 —— 它那 4431 字符的 schema 只在
-        # 真的要调试的那一轮才值得付。见 LAZY_TOOL_NAMES 与 _run_load_tools。
-        #
-        # 必须写在 _apply_tool_schemas() **之后**：那一步要按名字取工具、
-        # 覆写 schema 与描述，虽然 get_func 对未激活的工具也会退化返回，
-        # 但"先覆写、再决定注不注册"的顺序读起来才不会有歧义。
-        if self.settings.lazy_debug_tool:
-            self._deactivate_lazy_tools()
+        # 自 v0.3.3 起，bsk_debug 始终在启动期保持静态注册（active=True），
+        # 不再按 lazy_debug_tool 停用并在对话中途改写 req.func_tool，
+        # 以彻底避免多步工具循环中的 LLM KV 前缀缓存击穿，并原生融入
+        # AstrBot 的 deferred_tool_search 延迟工具索引池。
 
         astrbot_logger.info(
             "[bsk_browser] 已加载。bsk 路径=%s，最大会话=%d，仅管理员=%s",
@@ -641,37 +653,6 @@ class BskBrowserPlugin(Star):
                 # 它有自己的开关（enable_evaluate）且是独立的高危工具，
                 # 不该跟着"旧工具"一起被关掉，见 LEGACY_TOOL_NAMES 的注释。
                 continue
-            tool = llm_tools.get_func(name)
-            if tool is not None:
-                tool.active = False
-
-    def _deactivate_lazy_tools(self) -> None:
-        """按需加载：把 :data:`LAZY_TOOL_NAMES` 里的工具先设为不注册。
-
-        ``bsk_debug`` 默认就不注册给模型，等 ``bsk_load_tools`` 在被调用的那一轮
-        里把它加进 ``req.func_tool``（见 :meth:`_run_load_tools`）。
-
-        为什么直接设 ``tool.active = False`` 而不是调框架的
-        ``deactivate_llm_tool_async``：与 :meth:`_deactivate_legacy_tools` 同一个
-        理由 —— 后者会把这个名字写进**持久化**的 ``inactivated_llm_tools``
-        （全局 SharedPreferences）。这里的"不注册"是本插件的一项可关闭配置，
-        不该在全局配置里留下永久痕迹（用户改回 false、甚至卸载重装之后，
-        那个痕迹还在，工具会莫名其妙地一直关着）。
-
-        为什么改的是全局 ``active`` 却不会影响"按需"语义：``active`` 只决定
-        **初始**的工具列表；``bsk_load_tools`` 改的是当轮 ``req.func_tool``，
-        两者不在一个层次上。全局关掉是为了"不默认付这 4431 字符"，
-        当轮加进去是为了"要用时能用"。
-
-        Note:
-            与旧工具开关一样，本方法只在插件加载时执行一次，改配置需要重新
-            加载插件；用户若在 AstrBot WebUI 的「扩展 → 组件」里手动改过
-            ``bsk_debug`` 的开关，那一项会在本方法之后被 ``star_manager``
-            重新计算，因此**优先**于本项。
-        """
-        from astrbot.core.provider.register import llm_tools
-
-        for name in LAZY_TOOL_NAMES:
             tool = llm_tools.get_func(name)
             if tool is not None:
                 tool.active = False
@@ -1282,48 +1263,29 @@ class BskBrowserPlugin(Star):
     # --- bsk_load_tools -------------------------------------------------
 
     async def _run_load_tools(self, event: AstrMessageEvent, group: str) -> str:
-        """``bsk_load_tools`` 的唯一分支：把按需加载的大工具加进**本轮请求**。
+        """``bsk_load_tools`` 的唯一分支：只读返回 ``bsk_debug`` 引导，绝不改动 ``req.func_tool``。
 
-        为什么在 handler 里改 ``req.func_tool`` 就能立刻生效：
-        ``astr_main_agent`` 把同一个 ``ProviderRequest`` 对象既存进事件的 extra
-        （``set_extra("provider_request", req)``）又交给 ``tool_loop_agent_runner``
-        当 ``self.req``；那个 runner 的每一步都**现读** ``self.req.func_tool``
-        来构造下一次 provider 调用。所以在工具 handler 里改它，同一轮的
-        下一次 LLM 请求就带上了新工具，不需要等下一轮对话。
-
-        为什么这样不会污染别的会话：``ProviderRequest`` 是**每轮请求新建**的，
-        工具集不共享；用户的下一条消息会重新构造请求，``bsk_debug`` 自然回到
-        未加载状态。这正是我们要的语义（"只在当前这轮有效"）。
-        所以这里**只**往 ``req.func_tool`` 里加东西，绝不碰全局的 ``active``
-        标志 —— 改 ``active`` 才会真的影响所有人。
-
-        Note:
-            ``bsk_debug`` 在 ``lazy_debug_tool=true`` 时是 ``active=False`` 的。
-            这不影响本方法：``llm_tools.get_func`` 在找不到激活的同名工具时会
-            退化成返回未激活的那个（``func_tool_manager.py`` 的 ``get_func``），
-            而 ``ToolSet`` 的三个 schema 序列化器都不按 ``active`` 过滤 ——
-            加进 ``req.func_tool`` 就等于对它"临时激活一轮"。
+        为什么不再中途向 ``req.func_tool`` 插入工具（KV-Cache 不变式）：
+        多步工具循环中途修改 ``req.func_tool`` 会改变发往模型的顶层 ``tools``
+        前缀，直接击穿整段对话的 LLM KV 前缀缓存；而且在 AstrBot 4.30+ 的
+        ``deferred_tool_search`` 模式下，``DeferredToolSession`` 在轮前已冻结
+        工具索引，``active=False`` 的工具既进不了延迟索引池、轮中修改也不会
+        生效。因此 ``bsk_debug`` 自 v0.3.3 起保持启动期静态注册（``active=True``），
+        本方法只做纯只读引导与参数速查回执，保持 ``req.func_tool`` 字节不变。
 
         Args:
-            event: 消息事件，用来取本轮请求。
-            group: 要加载的能力组（校验层已确认它是 ``LOAD_TOOL_GROUPS`` 之一）。
+            event: 消息事件（保持统一分派签名）。
+            group: 要查看/引导的能力组（校验层已确认它是 ``LOAD_TOOL_GROUPS`` 之一）。
 
         Returns:
-            给模型看的中文回执。
+            给模型看的中文引导回执（不修改任何请求工具集）。
         """
+        del event
         if group != "debug":
             # 走不到这里：validate 只放行 TOOL_ACTIONS 里的取值。留一条兜底，
             # 免得将来加了新组却忘了在这里实现。
             return self._fail(f"暂不支持加载 {group!r} 这组能力。")
 
-        req = event.get_extra("provider_request")
-        if req is None:
-            return self._fail(
-                "无法加载调试能力：这次的请求上下文不可用（可能是调用方不是"
-                "正常的对话流程）。请直接告诉用户稍后重试，不要反复调用本工具。"
-            )
-
-        from astrbot.core.agent.tool import ToolSet
         from astrbot.core.provider.register import llm_tools
 
         tool = llm_tools.get_func("bsk_debug")
@@ -1333,15 +1295,28 @@ class BskBrowserPlugin(Star):
                 "请把这一情况告诉用户（通常是插件安装不完整）。"
             )
 
-        if req.func_tool is None:
-            req.func_tool = ToolSet()
-        req.func_tool.add_tool(tool)
+        if not getattr(tool, "active", True):
+            return self._fail(
+                "调试工具 bsk_debug 当前处于停用状态（可能已在 AstrBot 扩展组件管理中被手动关闭）。"
+                "如需使用抓包与网络调试，请在 AstrBot 中重新启用 bsk_debug 工具。"
+            )
 
-        return (
-            "已加载调试能力。现在可以用 bsk_debug 做抓包与网络调试，"
+        actions_hint = (
             "action 取 performance / aggregate / duplicates / requests / request / "
             "export / rules / rule_add / replay / start / status 等。"
             "典型顺序：先 start 开抓包，再去访问页面，最后读结果。"
+        )
+        if self._is_deferred_tool_search_mode():
+            return (
+                "调试工具 bsk_debug 已静态注册在延迟工具池中（不改动本轮工具列表以保护 KV 缓存）。"
+                '可通过 astrbot_tool_search(names=["bsk_debug"]) 查看完整参数定义，'
+                '并经 astrbot_invoke_tool(name="bsk_debug", arguments={"action": ...}) 直接调用。'
+                + actions_hint
+            )
+        return (
+            "调试工具 bsk_debug 已静态注册就绪（无需修改本轮工具列表，保持 KV 缓存稳定），"
+            "现在可以直接调用 bsk_debug 做抓包与网络调试，"
+            + actions_hint
         )
 
     async def _run_observe(self, key: str, args: dict) -> str:
@@ -1814,14 +1789,12 @@ class BskBrowserPlugin(Star):
 
     @filter.llm_tool("bsk_load_tools")
     async def bsk_load_tools(self, event: AstrMessageEvent, **kwargs):
-        """按需加载能力。目前只有一组：debug（抓包与网络调试）。
+        """查看调试能力使用引导（只读，不修改本轮工具列表）。目前只有一组：debug。
 
-        当你需要查接口返回、慢请求、重复请求，或要拦截/改写/重放某个请求时，
-        先调用本工具加载 debug，之后就能使用 bsk_debug（它的 action 取
-        performance / aggregate / duplicates / requests / request / export /
-        rules / rule_add / replay 等）。
-        注意 bsk_debug 平时**不在**工具列表里，不先加载就用不了它。
-        加载只在当前这一轮对话里有效，用户的下一条消息需要重新加载。
+        bsk_debug 已静态注册（不会中途改动工具列表以保护 KV 缓存）；
+        需要抓包、分析慢请求/重复请求或拦截重放请求时，可直接调用 bsk_debug
+        （在延迟工具发现模式下通过 astrbot_tool_search / astrbot_invoke_tool 调用），
+        或调用本工具获取这一轮调试能力的快速用法说明。
         """
         raw = dict(kwargs)
         # ``action`` 只有 debug 一个取值，模型漏填时按 debug 处理。

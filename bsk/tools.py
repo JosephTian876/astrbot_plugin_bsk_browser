@@ -641,8 +641,8 @@ TOOL_SCHEMAS: dict[str, dict] = {
         "properties": {
             "action": _p(
                 "string",
-                "要加载哪一组能力。目前只有 debug（抓包与网络调试），"
-                "填 debug 即可。加载只在当前这一轮对话里有效。",
+                "要查看/引导哪一组扩展能力。目前只有 debug（抓包与网络调试），"
+                "填 debug 即可；本工具只读返回用法说明，不改动当前轮次工具列表。",
                 enum=TOOL_ACTIONS["bsk_load_tools"],
             ),
         },
@@ -778,12 +778,11 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "replay 会带着用户的 cookie 重新发送一次请求，可能改动服务端数据。"
     ),
     "bsk_load_tools": (
-        "按需加载能力。目前只有一组：debug（抓包与网络调试）。"
-        "当你需要查接口返回、慢请求、重复请求，或要拦截/改写/重放某个请求时，"
-        "先调用本工具加载 debug，之后就能使用 bsk_debug"
-        "（它的 action 取 performance / aggregate / requests / rule_add / replay 等）。"
-        "注意 bsk_debug 平时不在工具列表里，不先加载就用不了它。"
-        "加载只在当前这一轮对话里有效，用户的下一条消息需要重新加载。"
+        "查看扩展调试能力引导（只读，不修改本轮工具列表以保护 KV 缓存）。目前只有一组：debug。"
+        "bsk_debug 已静态注册：在常规模式下可直接调用 bsk_debug，"
+        "在 deferred_tool_search 模式下可通过 astrbot_tool_search / astrbot_invoke_tool 调用。"
+        "调用本工具可获取这一轮调试所需的 bsk_debug 常用动作与调用指引"
+        "（performance / aggregate / requests / rule_add / replay 等）。"
     ),
     "bsk_interact": (
         "与当前标签页交互。action 取 click / hover / wheel / scroll-to / focus / blur / fill / "
@@ -1272,8 +1271,8 @@ def _validate_inspect(ctx: _Ctx) -> dict:
     if ctx.given("debug_action"):
         ctx.fail(
             f"{ctx.where()} 不接受 debug_action：调试已拆成独立的 bsk_debug 工具，"
-            '请先调用 bsk_load_tools（action="debug"）加载它，'
-            "然后用 bsk_debug（action 设为原来的 debug_action 取值）。"
+            "请直接调用 bsk_debug（action 设为原来的 debug_action 取值；"
+            '延迟工具模式下可先用 astrbot_tool_search 或 bsk_load_tools(action="debug") 查看说明）。'
         )
 
     if action in ("observe", "snapshot"):
@@ -2063,9 +2062,9 @@ def validate(tool_name: str, args: dict) -> dict:
         if canonical == "debug":
             raise BskToolError(
                 f"{tool_name} 的 action 不再接受 debug：调试已拆成独立的 bsk_debug 工具，"
-                '它默认不注册 —— 请先调用 bsk_load_tools（action="debug"）加载它，'
-                "再用 bsk_debug（action 设为原来的 debug_action 取值，例如 "
-                'bsk_debug 的 action="capabilities"）。'
+                "请直接调用 bsk_debug（action 设为原来的 debug_action 取值，例如 "
+                'bsk_debug 的 action="capabilities"；延迟工具模式下可先通过 '
+                'astrbot_tool_search 或 bsk_load_tools(action="debug") 查看说明）。'
             )
         raise BskToolError(
             f"{tool_name} 的 action 必须是 "
