@@ -157,7 +157,7 @@ bsk --version
 | `enabled` | 布尔 | `true` | 插件总开关。关掉后所有浏览器工具直接拒绝调用，但不用卸载插件。 |
 | `legacy_tools` | 布尔 | `true` | 是否注册旧版工具。默认开启：开启时注册 4 个常用旧工具（`bsk_screenshot` / `bsk_close` / `bsk_status` / `bsk_logs`，见 6.2），罕见的 3 个由下面的 `legacy_fringe_tools` 单独控制。关掉它会停用全部 8 个旧工具，每轮对话省下 1631–1803 字符的工具说明（实测，见 6.3）。**`bsk_evaluate` 不受这一项影响**（它有独立的 `enable_evaluate`）。 |
 | `legacy_fringe_tools` | 布尔 | `false` | 是否注册罕见的 3 个旧工具：`bsk_open`（打开网页）、`bsk_read`（读页面）、`bsk_act`（点击/输入等交互）。默认关闭 —— 这三个都有等价的新工具（`bsk_page` / `bsk_inspect` / `bsk_interact`），关掉不会少任何能力，只省下每轮 1941–2061 字符（实测）。提示词或工作流里还在直接写这三个名字时才需要打开。只在 `legacy_tools` 开启时才有意义。 |
-| `lazy_debug_tool` | 布尔 | `true` | `bsk_debug`（抓包与网络调试，24 个动作）是否按需加载。默认开启：它一开始不注册给模型，模型需要调试时先调常驻的小工具 `bsk_load_tools` 把它加载进当轮（只在当轮有效）。关掉它就变成一直注册、随时可用，代价是每轮多带 4937–4971 字符（实测约 5000）。详见 6.1。 |
+| `lazy_debug_tool` | 布尔 | `true` | 兼容保留项。自 v0.3.3 起，为避免对话中途改写工具列表击穿大模型 KV 前缀缓存，插件不再在轮中动态注入工具：`bsk_debug` 启动期静态注册（在 AstrBot `deferred_tool_search` 模式下原生进入延迟工具索引池、平时零线协议工具前缀开销），`bsk_load_tools` 保留为只读引导入口。详见 6.1。 |
 | `bsk_path` | 字符串 | `"bsk"` | `bsk` 可执行文件的位置。填 `bsk` 表示从系统 PATH 查找；找不到时改填绝对路径，如 `C:\Users\Alice\.local\bin\bsk.exe`。 |
 | `browser_instance_id` | 字符串 | `""`（空） | 指定用哪个浏览器。留空即可：插件会自动选用唯一一个已连接的浏览器；同时连了好几个时才会报错要求你指定。 |
 | `command_timeout_sec` | 浮点 | `60.0` | 所有浏览器命令的统一超时（你愿意等多久）。每条命令另有一个内置的「最少需要多久」（打开网页 45 秒、读取页面 15 秒等），插件取两者里较大的那个 —— 所以调大这一项一定生效，调小它也不会让慢命令提前失败。最多填 110。整页截图通常不需要动这一项（实测约 11 秒），详见第 9 节第 1 条。 |
@@ -223,13 +223,13 @@ bsk --version
 
 ## 6. 8 个主工具 + 两组 legacy 旧工具
 
-插件一共注册 **16 个工具**，但默认只有 **12 个**会进入模型的工具列表：
+插件一共提供 **16 个工具**，默认静态注册其中 **13 个**给模型：
 
-- **8 个主工具（推荐）** —— 多数与腾讯 BrowserSkill 的命令结构一一对应（`bsk_debug` 是从 `browser_inspect` 拆出来的调试部分，`bsk_load_tools` 是本插件独有的加载入口，见 6.5），一个工具管一类事，用 `action` 参数选择具体动作，合计 **57 个 action**。其中 `bsk_debug` 默认按需加载（模型要先调 `bsk_load_tools`），所以默认就在列表里的是 7 个；
+- **8 个主工具（推荐）** —— 多数与腾讯 BrowserSkill 的命令结构一一对应（`bsk_debug` 是从 `browser_inspect` 拆出来的调试部分，`bsk_load_tools` 是本插件提供的只读调试指引入口，见 6.5），一个工具管一类事，用 `action` 参数选择具体动作，合计 **57 个 action**。自 v0.3.3 起 8 个主工具全部启动期静态注册，确保整段对话的 `tools` 前缀稳定以保护大模型 KV 缓存；
 - **4 个常驻旧工具（core）** —— `bsk_screenshot` / `bsk_close` / `bsk_status` / `bsk_logs`，由 `legacy_tools`（默认开启）控制。这几个要么新工具做不到（发图片、整页截图），要么是诊断入口；
 - **3 个罕见旧工具（fringe）** —— `bsk_open` / `bsk_read` / `bsk_act`，都有等价的新工具，由 `legacy_fringe_tools`（默认关闭）控制。
 
-另外 `bsk_evaluate` 是独立的高危工具，始终在注册表里，能不能用只由 `enable_evaluate` 决定（见第 5 节）。7 + 4 + 1 = 12，这就是默认的注册数。
+另外 `bsk_evaluate` 是独立的高危工具，始终在注册表里，能不能用只由 `enable_evaluate` 决定（见第 5 节）。8 + 4 + 1 = 13，这就是默认的静态注册数。
 
 你不需要记这些名字 —— 直接对机器人说人话就行，模型会自己决定调哪个。下表供你排查问题时对照。
 
@@ -240,15 +240,15 @@ bsk --version
 | `bsk_session` | 管理浏览器会话：启动、停止、列出。 | `start`、`stop`、`list`（3 个） | 要用浏览器前先 `start`；用户说「关掉浏览器」时 `stop`；排查「我这边还有会话吗」时 `list`。 |
 | `bsk_page` | 页面导航与等待。 | `navigate`、`back`、`forward`、`reload`、`wait`（5 个） | 用户说「打开 xxx」「回到上一页」时；点了会跳转的链接之后用 `wait` 等加载完成，避免读到旧页面。 |
 | `bsk_inspect` | 读取页面状态；抓控制台消息与网络请求。 | `observe`、`snapshot`、`html`、`screenshot`、`console`、`network`（6 个） | 最常用的是 `observe`（读正文 + 元素编号）；用户说「截个图」时用 `screenshot`；页面看起来没反应时用 `console` / `network` 查背后发生了什么。 |
-| `bsk_debug` ⚠️ | 抓包与网络调试：看性能与请求、导出证据，以及显式控制网络流量。**默认按需加载**。 | `performance`、`aggregate`、`duplicates`、`capabilities`、`activity`、`wait`、`pin`、`unpin`、`start`、`stop`、`status`、`requests`、`request`、`operations`、`operation`、`console`、`pages`、`export`、`rules`、`rule_add`、`rule_enable`、`rule_disable`、`rule_remove`、`replay`（24 个） | 模型要先调 `bsk_load_tools` 把它加载进来，再用它查接口返回、慢请求、重复请求，或拦截/改写/重放请求。⚠️ `replay` 会带着你的登录状态把一条真实请求重发一次（可能改动服务端数据）；`rule_add` / `rule_enable` 能拦截、改写或伪造真实请求的返回。 |
-| `bsk_load_tools` | 按需加载大工具，目前只有 `debug` 一组。 | `debug`（1 个） | 模型需要抓包或网络调试时，先调它把 `bsk_debug` 加载进**当前这一轮**。 |
+| `bsk_debug` ⚠️ | 抓包与网络调试：看性能与请求、导出证据，以及显式控制网络流量。**启动期静态注册**（兼容 AstrBot `deferred_tool_search`）。 | `performance`、`aggregate`、`duplicates`、`capabilities`、`activity`、`wait`、`pin`、`unpin`、`start`、`stop`、`status`、`requests`、`request`、`operations`、`operation`、`console`、`pages`、`export`、`rules`、`rule_add`、`rule_enable`、`rule_disable`、`rule_remove`、`replay`（24 个） | 直接调用（或在 AstrBot `deferred_tool_search` 模式下经 `astrbot_tool_search` / `astrbot_invoke_tool` 发现与调用）来查接口返回、慢请求、重复请求，或拦截/改写/重放请求。⚠️ `replay` 会带着你的登录状态把一条真实请求重发一次（可能改动服务端数据）；`rule_add` / `rule_enable` 能拦截、改写或伪造真实请求的返回。 |
+| `bsk_load_tools` | 只读调试工具引导入口，目前提供 `debug` 组使用说明。 | `debug`（1 个） | 兼容既有提示词；调用时只返回 `bsk_debug` 的用法指引，绝不在轮中修改工具列表（保护 KV 前缀缓存）。 |
 | `bsk_interact` | 与页面交互：点击、输入、按键、滚动等。 | `click`、`hover`、`wheel`、`scroll-to`、`focus`、`blur`、`fill`、`select`、`press`（9 个） | 用户说「点那个按钮」「在搜索框里输入 xxx」「往下滚一点」时。操作完通常再 `observe` 一次确认结果。 |
 | `bsk_tabs` | 管理当前会话可见的标签页。 | `list`、`create`、`select`、`close`、`borrow`、`return`（6 个） | 需要同时开好几页、或在多个标签页之间来回切换时。⚠️ `borrow` 会把**你自己**的标签页移进 Agent Window，用完请尽快 `return`（停止会话时会自动归还）。 |
 | `bsk_assist` | 调整窗口尺寸、模拟手机/平板设备、请真人帮忙完成页内步骤。 | `resize`、`emulate`、`request-help`（3 个） | 要测响应式布局时用 `resize` / `emulate`；遇到验证码、短信码这类机器人做不了的事，用 `request-help` 弹出提示浮层等你操作。 |
 
 几点需要知道的行为：
 
-- **`bsk_debug` 默认按需加载**：它一开始不在模型的工具列表里，模型需要时会先调 `bsk_load_tools(action="debug")`，之后**同一轮对话的下一步**就能用 `bsk_debug` 了。加载只对当前这一轮有效 —— 你发下一条消息时它又回到未加载状态。这样做是因为它光参数说明就有 4431 字符，而绝大多数对话并不调试网络。想让它一直在，把 `lazy_debug_tool` 关掉即可（代价是每轮多带约 5000 字符）。
+- **`bsk_debug` 启动期静态注册（v0.3.3 KV 缓存保护）**：v0.3.0–v0.3.2 曾采用轮中动态注入，但实测会击穿大模型 KV 前缀缓存且不兼容 AstrBot 4.30+ 延迟工具发现。自 v0.3.3 起 `bsk_debug` 改为启动期静态注册：开启 AstrBot `deferred_tool_search` 时它原生进入框架延迟索引池、平时零线协议前缀开销；常规模式下整段会话工具前缀稳定可缓存。`bsk_load_tools(action="debug")` 保留为纯只读指引入口。若想彻底停用 `bsk_debug`，可在 AstrBot WebUI「扩展 → 组件」中手动关闭。
 - `bsk_inspect` 的 `screenshot` **只回一段文字描述，不会把图片发给你**。要真的收到图片、或要整页长图，请让机器人用旧工具 `bsk_screenshot`（见 6.2）。
 - `bsk_session(start)` 的 `no_focus` 参数目前没有效果：本插件始终在后台打开窗口，不抢焦点。保留这个参数只是为了让参数名与 BrowserSkill 对齐。
 - `bsk_assist` 的 `request-help` 返回的 `outcome` 里，**只有 `continued` 与 `completed` 表示你已经做完了**；`cancelled` / `timed_out` / `navigated` / `disabled` 都不是。这一点插件会如实转达给模型，避免它在你根本没碰过的页面上继续操作。
@@ -336,8 +336,8 @@ bsk --version
 | `bsk_session` | `browser_session` | 会话的启动、停止、列出 |
 | `bsk_page` | `browser_page` | 导航、前进后退、刷新、等待 |
 | `bsk_inspect` | `browser_inspect` | 读页面、截图、控制台、网络 |
-| `bsk_debug` | `browser_inspect` 的 debug 部分 | 从上面那个工具里拆出来的抓包与网络调试，24 个 action 名与 BrowserSkill 的 debug 子动作一致。拆开是为了让不调试的对话不必为它付费（见 6.1） |
-| `bsk_load_tools` | （无对应） | 本插件独有的按需加载入口。BrowserSkill / DSH 侧的懒加载由 skill 触发，没有一个同名工具 |
+| `bsk_debug` | `browser_inspect` 的 debug 部分 | 从上面那个工具里拆出来的抓包与网络调试，24 个 action 名与 BrowserSkill 的 debug 子动作一致（见 6.1） |
+| `bsk_load_tools` | （无对应） | 本插件提供的只读调试引导入口（兼容既有提示词，绝不改写轮中工具列表） |
 | `bsk_interact` | `browser_interact` | 点击、输入、按键、滚动等页面交互 |
 | `bsk_tabs` | `browser_tabs` | 标签页的列出、新建、切换、关闭、借用、归还 |
 | `bsk_assist` | `browser_assist` | 窗口尺寸、设备模拟、请真人帮忙 |

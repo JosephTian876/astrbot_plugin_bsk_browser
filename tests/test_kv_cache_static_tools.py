@@ -215,10 +215,19 @@ async def test_bsk_load_tools_never_mutates_req_func_tool_in_classic_or_deferred
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """调用 bsk_load_tools(action='debug') 绝不修改 req.func_tool，且适配两种宿主工具模式。"""
+    """调用 bsk_load_tools(action='debug') 绝不修改 req.func_tool，且适配 4.30+/旧路径与 UMO 配置。"""
     main_mod, registry = _load_plugin_module(monkeypatch)
-    host_config: dict = {"provider_settings": {"tool_schema_mode": "full"}}
-    ctx = SimpleNamespace(get_config=lambda: host_config)
+    host_config: dict = {"agent": {"config": {"misc": {"tool_schema_mode": "full"}}}}
+    umo_configs: dict[str, object] = {}
+    seen_umos: list[str | None] = []
+
+    def _get_config(umo: str | None = None):
+        seen_umos.append(umo)
+        if umo and umo in umo_configs:
+            return umo_configs[umo]
+        return host_config
+
+    ctx = SimpleNamespace(get_config=_get_config)
     plugin = main_mod.BskBrowserPlugin(
         ctx,
         config={
@@ -245,6 +254,8 @@ async def test_bsk_load_tools_never_mutates_req_func_tool_in_classic_or_deferred
         assert "bsk_debug" not in func_tool.names()
         assert "bsk_debug" in reply_classic
         assert "静态注册" in reply_classic
+        assert "astrbot_tool_search" not in reply_classic
+        assert seen_umos[-1] == "aiocqhttp:FriendMessage:1"
 
         # Case 2: req.func_tool is None — MUST remain None (never allocated or mutated mid-turn).
         req_none = SimpleNamespace(func_tool=None)
@@ -257,15 +268,37 @@ async def test_bsk_load_tools_never_mutates_req_func_tool_in_classic_or_deferred
         assert "bsk_debug" in reply_no_req
         assert "无法加载" not in reply_no_req
 
-        # Case 4: deferred_tool_search mode — guides model to astrbot_tool_search / astrbot_invoke_tool
-        # without mutating req.func_tool.
-        host_config["provider_settings"]["tool_schema_mode"] = "deferred_tool_search"
+        # Case 4a: AstrBot 4.30+ canonical path agent.config.misc.tool_schema_mode="deferred_tool_search"
+        host_config["agent"]["config"]["misc"]["tool_schema_mode"] = "deferred_tool_search"
         reply_deferred = await plugin.bsk_load_tools(event, action="debug")
         assert func_tool.mutated is False
         assert func_tool.tools == before_snapshot
         assert "astrbot_tool_search" in reply_deferred
         assert "astrbot_invoke_tool" in reply_deferred
         assert "bsk_debug" in reply_deferred
+
+        # Case 4b: Per-UMO config override (global is full, UMO config uses deferred_tool_search via attr access)
+        host_config["agent"]["config"]["misc"]["tool_schema_mode"] = "full"
+        umo_configs["aiocqhttp:FriendMessage:1"] = SimpleNamespace(
+            agent=SimpleNamespace(
+                config=SimpleNamespace(misc=SimpleNamespace(tool_schema_mode="deferred_tool_search"))
+            )
+        )
+        reply_umo_deferred = await plugin.bsk_load_tools(event, action="debug")
+        assert func_tool.mutated is False
+        assert "astrbot_tool_search" in reply_umo_deferred
+        assert "astrbot_invoke_tool" in reply_umo_deferred
+        umo_configs.clear()
+
+        # Case 4c: Fallback paths (agent_runner.config.misc and legacy provider_settings) + no-arg get_config stub
+        ctx.get_config = lambda: {"agent_runner": {"config": {"misc": {"tool_schema_mode": "deferred_tool_search"}}}}
+        reply_runner_fallback = await plugin.bsk_load_tools(event, action="debug")
+        assert "astrbot_tool_search" in reply_runner_fallback
+
+        ctx.get_config = lambda: {"provider_settings": {"tool_schema_mode": "deferred_tool_search"}}
+        reply_legacy_fallback = await plugin.bsk_load_tools(event, action="debug")
+        assert "astrbot_tool_search" in reply_legacy_fallback
+        assert func_tool.mutated is False
 
         # Case 5: If an operator explicitly disabled bsk_debug in WebUI (active=False),
         # bsk_load_tools respects that setting instead of re-enabling or injecting it.

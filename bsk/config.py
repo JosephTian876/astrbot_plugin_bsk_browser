@@ -406,6 +406,37 @@ def read_framework_tool_timeout(config_obj: Any) -> float | None:
         return None
 
 
+FRAMEWORK_TOOL_SCHEMA_MODE_PATHS: tuple[tuple[str, ...], ...] = (
+    ("agent", "config", "misc", "tool_schema_mode"),
+    ("agent_runner", "config", "misc", "tool_schema_mode"),
+    ("provider_settings", "tool_schema_mode"),
+)
+
+
+def read_framework_tool_schema_mode(config_obj: Any) -> str:
+    """从 AstrBot 主配置/会话配置里读出 ``tool_schema_mode``（兼容 4.30+ 与旧路径）。
+
+    按优先级依次探测：
+    1. ``agent.config.misc.tool_schema_mode``（AstrBot 4.30+ 标准路径）
+    2. ``agent_runner.config.misc.tool_schema_mode``（过渡路径）
+    3. ``provider_settings.tool_schema_mode``（旧版路径）
+
+    同时兼容 dict 与属性访问；读不到或非字符串时返回空字符串，绝不抛异常。
+    """
+    try:
+        for path in FRAMEWORK_TOOL_SCHEMA_MODE_PATHS:
+            node: Any = config_obj
+            for key in path:
+                node = _dig_one_level(node, key)
+                if node is None:
+                    break
+            if isinstance(node, str) and node.strip():
+                return node.strip()
+        return ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _dig_one_level(node: Any, key: str) -> Any:
     """从配置树里取一层子节点，取不到时返回 ``None``。
 

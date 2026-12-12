@@ -565,7 +565,7 @@ async def bsk_session(self, event: AstrMessageEvent, **kwargs):
 | `current` 会话回退 | `stop` 后回退到最近的 active 会话 | **不回退** | 有意分歧。自动回退意味着"关掉 A 之后，下一个操作打在 B 上"，而 B 是用户可能没意识到还开着的会话。不回退会让模型明确地重新 `start`，代价是一次多余调用，换来的是不会误操作另一个会话 |
 | 会话状态机 | `starting` / `active` / `cleanup` 三态 | 只有 `owns()` | 未实现"半途失败的 start"清理。AstrBot 侧没有对应的生命周期事件可挂；会话泄漏由 journal + `recover_orphans()` 在下次启动时兜底（§4.3 与 §6.1），启动超时留下的孤儿窗口另由可恢复启动的令牌路径兜底（§5 D12） |
 | SSE 实时观察 / 侧边栏 UI / 缩略图 | 有 | **无** | 展示层能力。AstrBot 没有 DSH 的 `webServer` 路由 seam 与客户端插件体系，无承载之处 |
-| `lazyTools`（大工具按需注册） | 有（skill 调用后注册） | **支持**（模型调用 `bsk_load_tools` 后加载 `bsk_debug`） | 触发方式不同：DSH 靠 skill 触发，本插件靠一个常驻的小工具触发；本插件改的是**当轮** `ProviderRequest.func_tool`，同一轮的下一次请求就生效，不必等下一步操作（§5 D11）。它替换掉了早先"只能在插件加载期开关"的权宜方案 |
+| `lazyTools`（大工具按需注册） | 有（skill 调用后注册） | **静态注册 + 延迟索引兼容**（v0.3.3 起 `bsk_debug` 静态注册，`bsk_load_tools` 转为只读引导） | v0.3.0–v0.3.2 曾靠 `bsk_load_tools` 改写当轮 `ProviderRequest.func_tool`，但会击穿大模型 KV 前缀缓存且不兼容 AstrBot 4.30+ `deferred_tool_search`；v0.3.3 起改为静态确定性注册，延迟发现交给宿主框架（§5 D11） |
 | `bsk_evaluate` | **不暴露** | **保留**（独立开关 + 强制管理员） | 本插件**超出** DSH 的部分。这是 0.1.x 的既有功能，且风险已由 `enable_evaluate` + `evaluate_require_admin` 两道独立闸单独门控（§5 D7）。移除它等于回退既有能力 |
 | `bsk_screenshot` 的 `full_page` | 未暴露 | **保留** | 同上，既有功能，且严格更强（能截整个长页面）。注意新工具的 `screenshot` 是 DSH 语义，没有整页能力 |
 | 新 `screenshot` 是否把图片发给用户 | 会发 | **不发**（只回文字） | 新 handler 返回 `str`，不是 async generator，拿不到 `yield event.image_result(...)` 那条路。这是本次改造里**唯一的功能回退点**，因此旧工具 `bsk_screenshot` 必须保留 |
@@ -666,8 +666,8 @@ self._journal_add(fresh)           # ← 永远执行不到
 | `verify_failure_ux.py` | 环境未就绪时的提示质量（不能是 Python 堆栈） | ❌ |
 | `verify_stop_timing_real.py` | `session stop` 真实耗时（为超时预算提供数据依据） | ✅ |
 | `verify_wait_navigation_real.py` | 新增暴露的 `wait_for_navigation` 动作真实可用且只读 | ✅ |
-| `verify_lazy_debug_real.py` | `bsk_debug` 按需加载的完整链路：默认不在工具列表、调 `bsk_load_tools` 后进入**当轮** `req.func_tool`、加载后能真的执行；以及"重新按注册表构造的请求里它仍然不在"（证明没有偷偷改全局） | ✅ |
-| `verify_legacy_groups.py` | `legacy_tools` × `legacy_fringe_tools` 四种组合的真实注册数（15 / 12 / 8 / 8）、`bsk_evaluate` 始终在、`lazy_debug_tool=false` 时 `bsk_debug` 回来 | ❌ |
+| `verify_lazy_debug_real.py` | `bsk_debug` 静态注册与 `bsk_load_tools` 只读引导链路：默认即注册、调用 `bsk_load_tools` 零 `req.func_tool` 变更、`lazy_debug_tool` 双值保持一致、不改全局状态 | ✅ |
+| `verify_legacy_groups.py` | `legacy_tools` × `legacy_fringe_tools` 四种组合的真实注册数（16 / 13 / 9 / 9）、`bsk_evaluate` 与 `bsk_debug` 始终静态注册、`lazy_debug_tool` 双值注册数一致 | ❌ |
 | `verify_release_ready.py` | 发布前自检（37 项）：元数据、合规红线、架构约束、工作区卫生 | ❌ |
 
 logger 注入与数据落盘位置这两条改动另有专门的单元测试，见 §6.3。

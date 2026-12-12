@@ -38,6 +38,7 @@ from .bsk import tools as tools_mod
 from .bsk.config import (
     Settings,
     parse_settings,
+    read_framework_tool_schema_mode,
     read_framework_tool_timeout,
     validate_settings,
 )
@@ -447,21 +448,26 @@ class BskBrowserPlugin(Star):
             return None
         return read_framework_tool_timeout(config_obj)
 
-    def _is_deferred_tool_search_mode(self) -> bool:
-        """探测宿主 AstrBot 当前是否开启了 ``deferred_tool_search`` 工具模式。"""
+    def _is_deferred_tool_search_mode(
+        self, event: AstrMessageEvent | None = None
+    ) -> bool:
+        """探测宿主 AstrBot 当前会话是否开启了 ``deferred_tool_search`` 工具模式。"""
         try:
             getter = getattr(self.context, "get_config", None)
             if not callable(getter):
                 return False
-            config_obj = getter()
+            umo = getattr(event, "unified_msg_origin", None) if event is not None else None
+            config_obj: Any = None
+            if isinstance(umo, str) and umo.strip():
+                try:
+                    config_obj = getter(umo=umo)
+                except TypeError:
+                    config_obj = getter()
+            else:
+                config_obj = getter()
         except Exception:  # noqa: BLE001
             return False
-        if not isinstance(config_obj, dict):
-            return False
-        provider_settings = config_obj.get("provider_settings")
-        if not isinstance(provider_settings, dict):
-            return False
-        return str(provider_settings.get("tool_schema_mode") or "").strip() == "deferred_tool_search"
+        return read_framework_tool_schema_mode(config_obj) == "deferred_tool_search"
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -1280,7 +1286,6 @@ class BskBrowserPlugin(Star):
         Returns:
             给模型看的中文引导回执（不修改任何请求工具集）。
         """
-        del event
         if group != "debug":
             # 走不到这里：validate 只放行 TOOL_ACTIONS 里的取值。留一条兜底，
             # 免得将来加了新组却忘了在这里实现。
@@ -1306,7 +1311,7 @@ class BskBrowserPlugin(Star):
             "export / rules / rule_add / replay / start / status 等。"
             "典型顺序：先 start 开抓包，再去访问页面，最后读结果。"
         )
-        if self._is_deferred_tool_search_mode():
+        if self._is_deferred_tool_search_mode(event):
             return (
                 "调试工具 bsk_debug 已静态注册在延迟工具池中（不改动本轮工具列表以保护 KV 缓存）。"
                 '可通过 astrbot_tool_search(names=["bsk_debug"]) 查看完整参数定义，'
