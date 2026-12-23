@@ -30,6 +30,7 @@ from .config import (
     as_timeout_seconds,
 )
 from .cooperation import extract_sync_observation
+from .daemon import DaemonSupervisor, check_version_health
 from .errors import (
     CODE_BROWSER_AMBIGUOUS,
     COOPERATION_UNOBSERVABLE_REASONS,
@@ -50,6 +51,13 @@ from .models import (
 from .pages import parse_observation, summarize
 from .paths import default_journal_path, default_shot_dir
 from .runner import BskRunner
+from .sandbox import (
+    cleanup_downloads,
+    prepare_download_path,
+    resolve_upload_files,
+    verify_download_size,
+)
+from .service_v040 import _V040ServiceMixin
 from .session import SessionManager
 from .shots import (
     cleanup_shots,
@@ -176,9 +184,10 @@ class ShotPayload:
     byte_size: int = 0
     for_llm: str = ""
     warning: str = ""
+    capture_id: str = ""
 
 
-class BskService:
+class BskService(_V040ServiceMixin):
     """把 bsk 能力编排成"打开 / 读取 / 操作 / 截图 / 关闭"五个用例。
 
     Args:
@@ -213,10 +222,26 @@ class BskService:
         self._logger = logger or NULL_LOGGER
         # 先落框架上限再建 runner/sessions：它是纯数据，不产生任何副作用。
         self.framework_tool_timeout = framework_tool_timeout
+        idle_cfg = getattr(settings, "idle_release_sec", 240.0)
+        bsk_session_idle = (
+            max(300.0, float(idle_cfg) + 60.0)
+            if isinstance(idle_cfg, (int, float))
+            and not isinstance(idle_cfg, bool)
+            and math.isfinite(idle_cfg)
+            and idle_cfg > 0
+            else 300.0
+        )
         self.runner = runner or BskRunner(
             settings.bsk_path,
             default_timeout=settings.command_timeout_sec,
+            session_idle_sec=bsk_session_idle,
         )
+        self.daemon = DaemonSupervisor(
+            self.runner,
+            session_idle_sec=bsk_session_idle,
+            logger=self._logger,
+        )
+        self._cached_cli_version: str | None = None
         # journal 是"尽力而为"的辅助机制：解析默认位置时会试着建一次数据目录
         # （判定"能不能用"的唯一可靠办法），但失败就降级到临时目录，
         # 绝不抛异常、也绝不影响插件加载。真正的读写发生在建/停会话和
@@ -1274,6 +1299,9 @@ class BskService:
             "bsk_path": self.settings.bsk_path,
             "admin_only": self.settings.admin_only,
             "max_sessions": self.settings.max_sessions,
+            "daemon_supervised": bool(
+                getattr(getattr(self, "daemon", None), "owns_process", False)
+            ),
         }
         try:
             exe = self.runner.resolve()
@@ -1283,6 +1311,10 @@ class BskService:
             info["error"] = exc.friendly
             return info
 
+        cli_ver = await self.cli_version()
+        if cli_ver:
+            info["cli_version"] = cli_ver
+
         try:
             result = await self.runner.run_or_raise(
                 ["status", "--json"], timeout=self._timeout(TIMEOUT_QUICK)
@@ -1290,8 +1322,11 @@ class BskService:
             data = result.data if isinstance(result.data, dict) else {}
             info["daemon"] = {
                 "version": data.get("daemon_version"),
+                "protocol_version": data.get("protocol_version"),
                 "pid": data.get("pid"),
                 "uptime_secs": data.get("uptime_secs"),
+                "ws_port": data.get("ws_port"),
+                "sock_path": data.get("sock_path"),
             }
             browsers = data.get("browsers")
             if isinstance(browsers, list):
@@ -1300,12 +1335,26 @@ class BskService:
                         "instance_id": b.get("instance_id"),
                         "name": b.get("browser_name"),
                         "label": b.get("label"),
+                        "browser_version": b.get("browser_version"),
+                        "extension_version": b.get("extension_version"),
+                        "extension_protocol_version": b.get("extension_protocol_version"),
+                        "engine": b.get("engine"),
+                        "session_count": b.get("session_count"),
                         "unresponsive": b.get("unresponsive"),
                         "version_skew": b.get("version_skew"),
                     }
                     for b in browsers
                     if isinstance(b, dict)
                 ]
+            if isinstance(data.get("version_skew_browsers"), list):
+                info["version_skew_browsers"] = list(data["version_skew_browsers"])
+            if data.get("last_protocol_mismatch") is not None:
+                info["last_protocol_mismatch"] = data.get("last_protocol_mismatch")
+            if isinstance(data.get("local_auth"), dict):
+                info["local_auth"] = dict(data["local_auth"])
+            health = check_version_health(cli_ver, data)
+            if health:
+                info["health_warnings"] = health
         except BskError as exc:
             info["error"] = exc.friendly
 
@@ -1329,8 +1378,15 @@ class BskService:
         return await self.sessions.release(key)
 
     async def shutdown(self) -> int:
-        """关闭全部会话。插件 ``terminate()`` 调用。"""
-        return await self.sessions.release_all()
+        """关闭全部会话，并优雅停止插件托管的前台 daemon（若有）。插件 ``terminate()`` 调用。"""
+        closed = await self.sessions.release_all()
+        supervisor = getattr(self, "daemon", None)
+        if supervisor is not None and getattr(supervisor, "owns_process", False):
+            try:
+                await supervisor.stop()
+            except Exception as exc:  # noqa: BLE001
+                self._logger.warning("停止前台托管 daemon 时出错（已忽略）：%r", exc)
+        return closed
 
     async def recover_orphans(self) -> int:
         """清理上一次进程遗留的、仍然活着的自己的会话。
@@ -2587,14 +2643,18 @@ class BskService:
             if alias in opts and "key" not in opts:
                 opts["key"] = opts.pop(alias)
         session_key = self._resolve(key)
+
+        if action == "upload":
+            return await self._interact_upload(session_key, tab_id=tab_id, opts=opts)
+        if action == "download":
+            return await self._interact_download(session_key, tab_id=tab_id, opts=opts)
+
         argv, readonly = self._build_interact_args(action, opts)
         result = await self.sessions.execute(
             session_key,
             lambda sid: self._with_tab_id(argv, tab_id)
             + ["--session", sid, "--json"],
             timeout=self._timeout(self._interact_timeout_builtin(action)),
-            # 写类动作（click/fill/press/select/hover）绝不允许在不确定态下执行
-            # —— 那可能造成重复点击、重复提交。
             allow_uncertain=readonly,
         )
         out: dict[str, Any] = {
@@ -2603,6 +2663,146 @@ class BskService:
             "tab_id": self._payload_tab_id(result.data),
         }
         out.update(self._interact_result(action, opts, result.data, readonly))
+        return out
+
+    async def _interact_upload(
+        self, session_key: str, *, tab_id: int | None, opts: dict[str, Any]
+    ) -> dict[str, Any]:
+        """受严格目录白名单保护的本地文件上传（``bsk upload``）。"""
+        if not getattr(self.settings, "enable_upload", False):
+            raise BskError(
+                "enable_upload 未开启",
+                friendly=(
+                    "网页上传本地文件功能默认关闭。"
+                    "如需上传，请管理员在插件配置中开启「允许网页上传本地文件」（enable_upload），"
+                    "并把待上传文件放到允许上传的目录白名单内。"
+                ),
+                code="permission_denied",
+                reason="local_file_error",
+            )
+        raw_files = opts.get("files") or []
+        if isinstance(raw_files, str):
+            raw_files = [raw_files]
+        data_dir = getattr(self.settings, "data_dir", "") or ""
+        allowed_dirs = getattr(self.settings, "allowed_upload_dirs", ()) or ()
+        resolved_files = resolve_upload_files(
+            list(raw_files),
+            allowed_dirs=allowed_dirs,
+            data_dir=data_dir,
+            logger=self._logger,
+        )
+        target = str(opts.get("target") or "").strip()
+        argv: list[str] = ["upload"]
+        if target:
+            argv.append(target)
+        for path in resolved_files:
+            argv += ["--file", str(path)]
+        mode = str(opts.get("mode") or "").strip()
+        if mode:
+            argv += ["--mode", mode]
+        expect = opts.get("expect")
+        if expect:
+            argv += ["--expect", self._render_debug_value("expect", expect)]
+        timeout_ms = opts.get("timeout_ms")
+        if timeout_ms is not None:
+            argv += ["--timeout", ServiceHelper.ms_value(timeout_ms)]
+
+        upload_timeout = self._timeout(120.0)
+        if timeout_ms is not None:
+            upload_timeout = max(upload_timeout, self._wait_timeout(int(timeout_ms)))
+
+        result = await self.sessions.execute(
+            session_key,
+            lambda sid: self._with_tab_id(argv, tab_id) + ["--session", sid, "--json"],
+            timeout=upload_timeout,
+            allow_uncertain=False,
+        )
+        out: dict[str, Any] = {
+            "session": self._session_field(session_key),
+            "action": "upload",
+            "tab_id": self._payload_tab_id(result.data),
+            "target": target,
+            "files": [p.name for p in resolved_files],
+            "changed": True,
+        }
+        if isinstance(result.data, dict):
+            for name, value in result.data.items():
+                if name not in out and (isinstance(value, (str, int, float, bool)) or value is None):
+                    out[name] = value
+        return out
+
+    async def _interact_download(
+        self, session_key: str, *, tab_id: int | None, opts: dict[str, Any]
+    ) -> dict[str, Any]:
+        """受限沙箱目录内的浏览器下载捕获（``bsk download``）。"""
+        if not getattr(self.settings, "enable_download", True):
+            raise BskError(
+                "enable_download 已关闭",
+                friendly="网页下载捕获功能已在插件配置中关闭，无法下载文件。",
+                code="permission_denied",
+                reason="local_file_error",
+            )
+        target = str(opts.get("target") or "").strip()
+        filename = str(opts.get("filename") or "").strip()
+        data_dir = getattr(self.settings, "data_dir", "") or ""
+        out_path = prepare_download_path(
+            filename,
+            session_key=session_key,
+            data_dir=data_dir,
+            logger=self._logger,
+        )
+        argv: list[str] = ["download"]
+        if target:
+            argv.append(target)
+        argv += ["--out", str(out_path)]
+        if opts.get("overwrite") is True:
+            argv.append("--overwrite")
+        expect = opts.get("expect")
+        if expect:
+            argv += ["--expect", self._render_debug_value("expect", expect)]
+        timeout_ms = opts.get("timeout_ms")
+        if timeout_ms is not None:
+            argv += ["--timeout", ServiceHelper.ms_value(timeout_ms)]
+
+        dl_timeout = self._timeout(120.0)
+        if timeout_ms is not None:
+            dl_timeout = max(dl_timeout, self._wait_timeout(int(timeout_ms)))
+
+        result = await self.sessions.execute(
+            session_key,
+            lambda sid: self._with_tab_id(argv, tab_id) + ["--session", sid, "--json"],
+            timeout=dl_timeout,
+            allow_uncertain=False,
+        )
+        data = result.data if isinstance(result.data, dict) else {}
+        final_path = str(data.get("path") or out_path)
+        max_mb = int(getattr(self.settings, "max_download_mb", 50) or 50)
+        ok, warn_msg, byte_size = verify_download_size(final_path, max_mb=max_mb)
+        try:
+            cleanup_downloads(data_dir, logger=self._logger)
+        except Exception:  # noqa: BLE001
+            pass
+        if not ok and "超过配置上限" in warn_msg:
+            raise BskError(
+                warn_msg,
+                friendly=warn_msg,
+                code="download_too_large",
+                reason="local_file_error",
+            )
+        out: dict[str, Any] = {
+            "session": self._session_field(session_key),
+            "action": "download",
+            "tab_id": self._payload_tab_id(data),
+            "target": target,
+            "path": final_path,
+            "byte_size": byte_size,
+            "changed": True,
+        }
+        if warn_msg:
+            out["warning"] = warn_msg
+        for name, value in data.items():
+            if name not in out and (isinstance(value, (str, int, float, bool)) or value is None):
+                out[name] = value
         return out
 
     @staticmethod
@@ -2739,6 +2939,14 @@ class BskService:
                 continue
             if name == "click_count":
                 argv += [flag, str(int(value))]
+                continue
+            if name == "expect":
+                argv += [
+                    flag,
+                    value
+                    if isinstance(value, str)
+                    else json.dumps(value, ensure_ascii=False, separators=(",", ":")),
+                ]
                 continue
             argv += [flag, str(value)]
         for name, flag in spec.bool_flags:
@@ -3104,24 +3312,10 @@ class BskService:
         *,
         ref: str = "",
         full_page: bool = False,
+        scope: str = "",
         tab_id: int | None = None,
     ) -> ShotPayload:
-        """screenshot 的扩展版（多 ref）。既有的 screenshot(key, full_page=)
-        保持不变并委托到本方法。
-
-        命令形式（CLI 报告 §10）::
-
-            bsk screenshot --ref <REF> --full-page --out <PATH> --session <ID> --json
-
-        Note:
-            ``ref`` 与 ``full_page`` 在 CLI 报告里是两个独立选项
-            （``--ref`` 把截图裁剪到该元素或 Canvas 区域；``--full-page``
-            是滚动拼接全页），报告没有说它们互斥，所以本方法两个都照传。
-            Canvas 点击（``click --capture/--image-x/--image-y``）依赖
-            ``screenshot --ref`` 返回的 capture id，所以 ``ref`` 非空时
-            我们**不**加 ``--full-page``：报告明确说 ``--capture`` 绑定的是
-            "``screenshot --ref`` 返回的图像"，而全页拼接出来的图不是那个区域。
-        """
+        """screenshot 的扩展版（支持 ref、full_page 与 0.7.1 scope）。"""
         session_key = self._resolve(key)
         directory = self.settings.screenshot_dir or self._default_shot_dir()
         out_path = make_shot_path(directory, session_key)
@@ -3138,23 +3332,26 @@ class BskService:
             argv += ["--ref", ref]
         if use_full_page:
             argv.append("--full-page")
+            if scope in ("follow", "current"):
+                argv += ["--scope", scope]
 
         result = await self.sessions.execute(
             session_key,
             lambda sid: self._with_tab_id(argv, tab_id)
             + ["--session", sid, "--json"],
             timeout=timeout,
-            # 截图是只读动作。
             allow_uncertain=True,
         )
         shot = Screenshot.from_json(result.data)
         if not shot.path:
             shot.path = str(out_path)
+        capture_id = ""
+        if isinstance(result.data, dict) and isinstance(result.data.get("capture_id"), str):
+            capture_id = result.data["capture_id"].strip()
 
         ok, reason = verify_shot(shot)
         warning = "" if ok else f"截图可能不完整：{reason}"
 
-        # 顺手清理旧图，避免磁盘无限增长（失败不影响主流程）。
         try:
             removed = cleanup_shots(directory)
             if removed:
@@ -3169,9 +3366,12 @@ class BskService:
             byte_size=shot.byte_size,
             for_llm=self._describe_shot(shot, use_full_page),
             warning=warning,
+            capture_id=capture_id,
         )
         if ref:
             payload.for_llm += f"（已裁剪到元素 {ref}。）"
+        if capture_id:
+            payload.for_llm += f"（capture_id={capture_id}）"
         return payload
 
 
@@ -3298,6 +3498,11 @@ INTERACT_SPECS: dict[str, _InteractSpec] = {
             ("capture_id", "--capture"),
             ("image_x", "--image-x"),
             ("image_y", "--image-y"),
+            ("expect", "--expect"),
+        ),
+        bool_flags=(
+            ("no_popup_tracking", "--no-popup-tracking"),
+            ("trusted", "--trusted"),
         ),
         ms_flags=(("timeout_ms", "--timeout"),),
     ),
@@ -3305,7 +3510,10 @@ INTERACT_SPECS: dict[str, _InteractSpec] = {
         argv=("hover",),
         allows_target=True,
         requires_target=True,
-        value_flags=(("modifiers", "--modifiers"),),
+        value_flags=(
+            ("modifiers", "--modifiers"),
+            ("expect", "--expect"),
+        ),
         ms_flags=(
             ("settle_ms", "--settle"),
             ("timeout_ms", "--timeout"),
@@ -3322,10 +3530,32 @@ INTERACT_SPECS: dict[str, _InteractSpec] = {
         ms_flags=(("timeout_ms", "--timeout"),),
         readonly=True,
     ),
+    "drag": _InteractSpec(
+        argv=("drag",),
+        allows_target=True,
+        requires_target=True,
+        value_flags=(
+            ("to", "--to"),
+            ("dx", "--dx"),
+            ("dy", "--dy"),
+            ("mode", "--mode"),
+            ("from_offset_x", "--from-offset-x"),
+            ("from_offset_y", "--from-offset-y"),
+            ("to_offset_x", "--to-offset-x"),
+            ("to_offset_y", "--to-offset-y"),
+            ("button", "--button"),
+            ("modifiers", "--modifiers"),
+            ("expect", "--expect"),
+        ),
+        bool_flags=(("trusted", "--trusted"),),
+        ms_flags=(
+            ("hold_ms", "--hold"),
+            ("duration_ms", "--duration"),
+            ("timeout_ms", "--timeout"),
+        ),
+    ),
     # 键用连字符，与 bsk CLI 的子命令名、以及 bsk/tools.py 里
     # TOOL_ACTIONS 的写法逐字一致（DSH 的 action 名也是 "scroll-to"）。
-    # 曾经这里写成下划线的 "scroll_to"，而 tools.validate 输出的是连字符，
-    # 两边对不上导致该 action 落进"没有对应子命令"分支、完全不可用。
     "scroll-to": _InteractSpec(
         argv=("scroll-to",),
         allows_target=True,
@@ -3351,11 +3581,10 @@ INTERACT_SPECS: dict[str, _InteractSpec] = {
         argv=("fill",),
         allows_target=True,
         requires_target=True,
-        # fill 的 --value 是必填的（CLI 报告 §27），而且**空串也要发出去**：
-        # "把字段清空"是一个正当操作，按"空值就跳过"的通用规则处理会做不到
-        # 这件事（还会把一次清空悄悄变成一次不改动）。例外登记在
-        # _EMPTY_VALUE_OK 里。
-        value_flags=(("value", "--value"),),
+        value_flags=(
+            ("value", "--value"),
+            ("expect", "--expect"),
+        ),
         bool_flags=(("no_clear", "--no-clear"),),
         ms_flags=(("timeout_ms", "--timeout"),),
     ),
@@ -3363,13 +3592,24 @@ INTERACT_SPECS: dict[str, _InteractSpec] = {
         argv=("select",),
         allows_target=True,
         requires_target=True,
-        value_flags=(("values", "--value"),),
+        value_flags=(
+            ("values", "--value"),
+            ("expect", "--expect"),
+        ),
         ms_flags=(("timeout_ms", "--timeout"),),
     ),
     "press": _InteractSpec(
         argv=("press",),
         leading_positionals=("key",),
-        value_flags=(("target", "--ref"),),
+        value_flags=(
+            ("target", "--ref"),
+            ("modifiers", "--modifiers"),
+            ("expect", "--expect"),
+        ),
+        bool_flags=(
+            ("no_popup_tracking", "--no-popup-tracking"),
+            ("trusted", "--trusted"),
+        ),
         ms_flags=(
             ("hold_ms", "--hold-ms"),
             ("timeout_ms", "--timeout"),
