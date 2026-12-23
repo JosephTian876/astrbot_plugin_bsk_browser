@@ -1,49 +1,18 @@
-"""``bsk observe`` 输出的 VOM 文本解析。
+"""``bsk observe`` / ``sync`` / ``open`` 输出的 VOM v1、VOM v2 与 ``@vom-diff 1`` 解析。
 
-``bsk observe --json`` 只返回 4 个字段，其中 ``text`` 是带标记的缩进文本树，
-不是 JSON 结构：
+兼容三种页面表示：
 
-.. code-block:: text
-
-    @vom 1
-    @view 910x604
-    @layers 1 focus=L1
-    L1 page
-      RootWebArea "Example Domain"
-        paragraph "……"
-          StaticText "……"
-        @e1 link "Learn more" [→ iana.org]
-
-标记含义（实测确认）：
-
-===============  ==================================================
-标记              含义
-===============  ==================================================
-``@vom 1``       VOM 协议版本号
-``@view 910x604`` 视口尺寸（CSS px）
-``@layers 1 …``  层数与焦点层
-``L1 page``      第 1 层，类型 page
-``RootWebArea "…"`` 页面标题就在这里（引号内）
-``@eN role "…"``  可交互元素：ref + role + 名称 + 可选目标
-===============  ==================================================
-
-关键事实（踩过的坑）：
-
-1. ``observe`` 没有独立的 ``title`` / ``url`` 字段。标题只能从
-   ``RootWebArea "..."`` 里正则提取。
-2. ref 形如 ``@eN``（N 从 1 递增），存进 :class:`~bsk.models.PageRef` 时
-   不带 ``@``（即 ``e1``），因为 bsk 的 ``--ref`` 参数两种写法都收，
-   而带不带 ``@`` 混用最容易出错，这里统一成不带。
-3. ``@view`` 里的尺寸是 CSS px，不是截图的像素尺寸。高分屏
-   （DPR≈2）下截图会大整整一倍：实测同一时刻 observe 报 ``910x604``，
-   而截图是 ``1850x1208``。所以不要拿 observe 的坐标去点截图里的位置，
-   也不要直接比较这两组数字；必须先用 ``截图宽 / 视口宽`` 算出 DPR 再换算。
-4. ``paragraph "X"`` 下面紧跟的 ``StaticText "X"`` 内容完全相同，
-   摘要里必须去重，否则白白翻倍占用 LLM 上下文。
+1. **VOM v1 / v2 全量树**（``@vom 1`` / ``@vom 2``）：
+   包含 ``@view``、``@layers``、可选 ``[state ... obs=oN url="..."]`` 紧凑头、
+   ``RootWebArea "..."``、正文节点以及 ``@eN role "name" [→ target] [field: "..."] [ctx: ...]``；
+2. **VOM 增量文本补丁**（``@vom-diff 1``）：
+   bsk 0.7.x 同页 ``sync --compact`` / ``plan`` 返回的增量差异，保留 ``+``/``-``/上下文行
+   与新增/变更的可交互元素，不再整页重发、也不误报"没有可交互元素"；
+3. **无变化紧凑回执**（``unchanged``）：
+   原样给出简短状态提示，节省上下文 token。
 
 本模块是纯函数集合：没有 IO、没有全局可变状态、不 import astrbot，
-可以脱离 AstrBot 与浏览器独立单测。所有输入都当作外部不可信数据处理，
-畸形输入一律优雅降级，绝不抛异常。
+所有输入均视为不可信外部数据，畸形输入一律优雅降级，绝不抛异常。
 """
 
 from __future__ import annotations
@@ -52,7 +21,13 @@ import re
 
 from .models import PageObservation, PageRef
 
-__all__ = ["parse_observation", "parse_vom_text", "summarize"]
+__all__ = [
+    "is_vom_diff",
+    "parse_observation",
+    "parse_state_header",
+    "parse_vom_text",
+    "summarize",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -87,22 +62,24 @@ TRUNCATION_NOTE = "……（页面内容过长，已截断）"
 # 视口：@view 910x604。分隔符宽容一点，兼容大写的 X 与全角乘号。
 _RE_VIEW = re.compile(r"@view\s+(\d+)\s*[xX\u00d7]\s*(\d+)")
 
-# 元素行：@e<编号> [role] "名字" [目标]
-#   - ^\s*     缩进（空格或 tab 都能吃）
-#   - @e\d+    必须是 @ 紧跟 e 再跟数字。这样 @vom / @view / @layers
-#              以及正文里出现的 "@example" 都不会被误判成元素
-#   - \b       编号后面必须是词边界，避免把 @e1x 这类东西吃进来
-#   - role 是可选的，因为有的行没有 role
+# 紧凑状态头：[state ... obs=o3 url="https://example.com" title="..."]
+_RE_STATE_HEADER = re.compile(r"^\s*\[state\b(?P<body>[^\]]*)\]\s*$")
+_RE_STATE_OBS = re.compile(r"\bobs=([^\s\]]+)")
+_RE_STATE_URL = re.compile(r'\burl="((?:[^"\\]|\\.)*)"')
+_RE_STATE_TITLE = re.compile(r'\btitle="((?:[^"\\]|\\.)*)"')
+
+# 元素行（兼容 VOM v1/v2 及 @vom-diff 1 中以 +/- 开头的新增/删除行）
 _RE_ELEMENT = re.compile(
-    r"^\s*@(?P<ref>e\d+)\b"
+    r"^\s*(?:[+-]\s*)?@(?P<ref>e\d+)\b"
     r"(?:\s+(?P<role>[A-Za-z][A-Za-z0-9_-]*))?"
     r"\s*(?P<tail>.*)$"
 )
 
-# tail 的三种形态，按优先级尝试
+# tail 的基础形态 + VOM v2 多方括号注解（[→ host] / [field: "..."] / [ctx: ...]）
 _RE_NAME_TARGET = re.compile(r'^"(?P<name>.*)"\s*\[(?P<target>[^\[\]]*)\]\s*$')
 _RE_NAME_ONLY = re.compile(r'^"(?P<name>.*)"\s*$')
-_RE_NAME_ESCAPED = re.compile(r'^"(?P<name>(?:[^"\\]|\\.)*)"')
+_RE_NAME_ESCAPED = re.compile(r'^"(?P<name>(?:[^"\\]|\\.)*)"(?P<rest>.*)$')
+_RE_BRACKET_TAG = re.compile(r"\[([^\[\]]*)\]")
 
 # 层声明行，如 "L1 page"（正文按行判断前会先 strip）
 _RE_LAYER = re.compile(r"^L\d+\b")
@@ -139,18 +116,12 @@ _ESCAPE_MAP = {
 
 
 def _sanitize(value: str) -> str:
-    """把无法编码成 UTF-8 的字符换成 U+FFFD。
-
-    bsk 的输出是外部数据，理论上可能残留孤立代理项（lone surrogate，
-    例如 ``\\ud800`` 这种"半个 emoji"）。这种字符串打印会抛
-    ``UnicodeEncodeError``，进而把整个工具调用打挂，所以必须提前清掉。
-    """
+    """把无法编码成 UTF-8 的字符换成 U+FFFD。"""
     if not value:
         return value
     try:
         value.encode("utf-8")
     except UnicodeEncodeError:
-        # 只有代理项区间会导致编码失败，逐字符替换即可。
         return "".join(
             "\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in value
         )
@@ -158,12 +129,7 @@ def _sanitize(value: str) -> str:
 
 
 def _unescape(value: str) -> str:
-    """还原 JSON 风格的反斜杠转义。
-
-    只处理已知的转义序列（``\\"`` ``\\\\`` ``\\n`` ``\\uXXXX`` 等），
-    认不出来的 ``\\x`` 原样保留 —— 否则 Windows 路径 ``C:\\Users`` 会被吃掉
-    一个反斜杠。
-    """
+    """还原 JSON 风格的反斜杠转义。"""
     if "\\" not in value:
         return value
 
@@ -172,7 +138,6 @@ def _unescape(value: str) -> str:
     n = len(value)
     while i < n:
         ch = value[i]
-        # 末尾孤零零一个反斜杠，或普通字符：直接收下
         if ch != "\\" or i + 1 >= n:
             out.append(ch)
             i += 1
@@ -188,7 +153,6 @@ def _unescape(value: str) -> str:
                 out.append(chr(int(hex4, 16)))
                 i += 6
             except ValueError:
-                # \u 后面不是 4 位十六进制，当普通反斜杠处理
                 out.append(ch)
                 i += 1
         else:
@@ -206,17 +170,7 @@ def _finalize(value: str, limit: int) -> str:
 
 
 def _take_quoted(value: str) -> str:
-    """从一段以引号开头的文本里取出引号内的内容。
-
-    分三档，越往后越宽松：
-
-    1. 引号有闭合（``"abc"``）→ 取第一对引号之间的内容。贪婪匹配到最后一个
-       引号，所以名字里含裸引号也能取全，例如 ``"Say "hi""`` → ``Say "hi"``；
-    2. 引号内有转义（``"a\\"b"``）→ 走转义感知匹配；
-    3. 引号没闭合（``"abc``）→ 降级取引号后的全部内容。
-
-    不以引号开头时返回空串，由调用方决定怎么兜底。
-    """
+    """从一段以引号开头的文本里取出引号内的内容。"""
     if not value.startswith('"'):
         return ""
 
@@ -232,11 +186,7 @@ def _take_quoted(value: str) -> str:
 
 
 def _first_quoted_or_raw(line: str) -> str:
-    """取一行里第一对引号的内容；没有引号就返回整行。
-
-    正文行的形态是 ``paragraph "正文"`` / ``StaticText "正文"``，
-    引号里的才是给人看的文字，role 之类的前缀要去掉。
-    """
+    """取一行里第一对引号的内容；没有引号就返回整行。"""
     m = _RE_FIRST_QUOTED.search(line)
     if m:
         return m.group(1)
@@ -248,8 +198,40 @@ def _clean_target(raw: str) -> str:
     return raw.lstrip(_TARGET_ARROW_CHARS).strip()
 
 
+def _parse_bracket_tags(rest: str) -> tuple[str, str, str]:
+    """解析尾部的方括号注解集合，返回 ``(target, field_label, context)``。
+
+    支持：
+    - ``[→ iana.org]`` / ``[-> example.com]`` → ``target``
+    - ``[field: "Email"]`` / ``[field: Email]`` → ``field_label``
+    - ``[ctx: row=2]`` / ``[ctx: ...]`` → ``context``
+    - 其他单一方括号值（如无箭头的跳转目标）→ 保留给 ``target``
+    """
+    target = ""
+    field_label = ""
+    context = ""
+    for m in _RE_BRACKET_TAG.finditer(rest):
+        inner = m.group(1).strip()
+        if not inner:
+            continue
+        low = inner.lower()
+        if low.startswith("field:"):
+            val = inner[len("field:") :].strip()
+            if val.startswith('"'):
+                val = _take_quoted(val)
+            field_label = val
+        elif low.startswith("ctx:"):
+            val = inner[len("ctx:") :].strip()
+            if val.startswith('"'):
+                val = _take_quoted(val)
+            context = val
+        elif not target:
+            target = _clean_target(inner)
+    return target, field_label, context
+
+
 def _parse_element_line(line: str) -> PageRef | None:
-    """解析一行元素声明，失败返回 None（不抛异常）。"""
+    """解析一行元素声明（兼容 VOM v1/v2），失败返回 None（不抛异常）。"""
     m = _RE_ELEMENT.match(line)
     if not m:
         return None
@@ -263,22 +245,37 @@ def _parse_element_line(line: str) -> PageRef | None:
 
     name = ""
     target = ""
-    mt = _RE_NAME_TARGET.match(tail)
-    if mt:
-        # 形态一：@e1 link "Learn more" [→ iana.org]
-        name = mt.group("name")
-        target = _clean_target(mt.group("target") or "")
+    field_label = ""
+    context = ""
+
+    # 优先检测带多方括号的 VOM v2 形态，同时兼容名字含裸引号的 VOM v1 形态。
+    if tail.startswith('"'):
+        # 若整行以单个方括号收尾且中间无额外方括号，优先走 VOM v1 兼容路径（支持名字内含裸引号）。
+        mt = _RE_NAME_TARGET.match(tail)
+        if mt and "[" not in mt.group("name"):
+            name = mt.group("name")
+            target, field_label, context = _parse_bracket_tags(f"[{mt.group('target')}]")
+        else:
+            me = _RE_NAME_ESCAPED.match(tail)
+            if me and me.group("rest").strip().startswith("["):
+                name = me.group("name")
+                target, field_label, context = _parse_bracket_tags(me.group("rest"))
+            else:
+                name = _take_quoted(tail)
+    elif "[" in tail:
+        prefix, bracket_rest = tail.split("[", 1)
+        name = prefix.strip()
+        target, field_label, context = _parse_bracket_tags("[" + bracket_rest)
     else:
-        name = _take_quoted(tail)
-        if not name and not tail.startswith('"'):
-            # 形态二：名字没加引号，如 @e1 link Submit
-            name = tail.strip()
+        name = tail.strip()
 
     return PageRef(
         ref=ref,
         role=_finalize(role, MAX_NAME_CHARS),
         name=_finalize(name, MAX_NAME_CHARS),
         target=_finalize(target, MAX_TARGET_CHARS),
+        field_label=_finalize(field_label, MAX_NAME_CHARS),
+        context=_finalize(context, MAX_NAME_CHARS),
     )
 
 
@@ -287,37 +284,68 @@ def _parse_element_line(line: str) -> PageRef | None:
 # ---------------------------------------------------------------------------
 
 
+def is_vom_diff(text: str) -> bool:
+    """判断文本是否为 bsk 0.7.x 的 ``@vom-diff 1`` 增量补丁。"""
+    if not isinstance(text, str) or not text:
+        return False
+    for line in text[:4096].splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("@vom-diff"):
+            return True
+        if stripped.startswith("@vom "):
+            return False
+        if not stripped.startswith("[state"):
+            return False
+    return False
+
+
+def parse_state_header(text: str) -> dict[str, str]:
+    """解析 VOM v2 / 紧凑输出顶部的 ``[state ... obs=oN url="..."]`` 状态头。"""
+    if not isinstance(text, str) or not text:
+        return {}
+    for line in text[:4096].splitlines()[:10]:
+        m = _RE_STATE_HEADER.match(line)
+        if not m:
+            continue
+        body = m.group("body") or ""
+        info: dict[str, str] = {}
+        mo = _RE_STATE_OBS.search(body)
+        if mo:
+            info["obs"] = mo.group(1).strip()
+        mu = _RE_STATE_URL.search(body)
+        if mu:
+            info["url"] = _finalize(mu.group(1), MAX_TITLE_CHARS)
+        mt = _RE_STATE_TITLE.search(body)
+        if mt:
+            info["title"] = _finalize(mt.group(1), MAX_TITLE_CHARS)
+        return info
+    return {}
+
+
 def parse_vom_text(text: str) -> tuple[str, list[PageRef], tuple[int, int] | None]:
-    """解析 VOM 文本树。
+    """解析 VOM 文本树（兼容 VOM v1、VOM v2 与 ``@vom-diff 1``）。
 
     Args:
-        text: ``observe --json`` 里的 ``text`` 字段原文。
+        text: ``observe`` / ``sync`` / ``open`` 返回的 ``text`` 字段原文。
 
     Returns:
-        三元组 ``(标题, 元素列表, 视口尺寸)``：
-
-        - 标题：``RootWebArea "..."`` 引号里的内容，找不到则为空串；
-        - 元素列表：按出现顺序排列的 :class:`~bsk.models.PageRef`，
-          ``ref`` 字段不带 ``@``；同一 ref 重复出现只保留第一次；
-        - 视口尺寸：``@view`` 里的 ``(宽, 高)``，单位是 CSS px；
-          解析不到、或者宽高不是正数时为 ``None``
-          （返回 ``None`` 而不是 ``(0, 0)``，是为了避免下游拿它做
-          DPR 换算时除零）。
-
-    Note:
-        本函数对任何输入都不抛异常。空串、非字符串、只有 ``@vom 1``、
-        缺 ``@view``、用 tab 缩进、名字里含引号、超长文本……全部走降级路径。
+        三元组 ``(标题, 元素列表, 视口尺寸)``。
     """
     if not isinstance(text, str) or not text:
         return "", [], None
 
-    # 超长文本先切掉，后面的 splitlines 就不会建出巨大的列表
     text = text[:MAX_TEXT_CHARS]
 
     title = ""
     viewport: tuple[int, int] | None = None
     refs: list[PageRef] = []
     seen_refs: set[str] = set()
+
+    state_meta = parse_state_header(text)
+    if state_meta.get("title"):
+        title = state_meta["title"]
 
     for line_no, line in enumerate(text.splitlines()):
         if line_no >= MAX_LINES:
@@ -330,28 +358,25 @@ def parse_vom_text(text: str) -> tuple[str, list[PageRef], tuple[int, int] | Non
             mv = _RE_VIEW.search(line)
             if mv:
                 width, height = int(mv.group(1)), int(mv.group(2))
-                # 0 或负数说明这个 "视口" 没有意义，当作没解析到
                 if width > 0 and height > 0:
                     viewport = (width, height)
 
         # 2) 标题：拿第一个非空的 RootWebArea。
-        #    这里用 startswith 严格匹配"行首标记"，而不是 in —— 否则正文里
-        #    恰好出现 "RootWebArea" 字样的段落会抢在真标题前面被误当成标题。
-        if not title and line.lstrip().startswith("RootWebArea"):
-            stripped_line = line.lstrip()
+        stripped_line = line.lstrip()
+        if not title and stripped_line.startswith("RootWebArea"):
             candidate = _take_quoted(stripped_line[len("RootWebArea") :].lstrip())
             if candidate:
                 title = _finalize(candidate, MAX_TITLE_CHARS)
 
-        # 3) 元素：@eN 必须出现在行首（允许前导缩进），
-        #    这样正文里出现的 "@e1" 字样不会被误当成元素
-        if len(refs) < MAX_REFS:
+        # 3) 元素：@eN 必须出现在行首（允许前导缩进，或 @vom-diff 的 +/- 前缀）。
+        #    删除行（以 '-' 开头）不再作为当前有效可交互元素收集。
+        if len(refs) < MAX_REFS and not stripped_line.startswith("-"):
             ref = _parse_element_line(line)
             if ref is not None and ref.ref not in seen_refs:
                 seen_refs.add(ref.ref)
                 refs.append(ref)
 
-    # 4) 标题兜底：逐行没找到（格式变了 / 前缀异常）时再全文捞一次
+    # 4) 标题兜底：逐行没找到时再全文捞一次
     if not title:
         mf = _RE_ROOT_FALLBACK.search(text)
         if mf:
@@ -361,27 +386,20 @@ def parse_vom_text(text: str) -> tuple[str, list[PageRef], tuple[int, int] | Non
 
 
 def parse_observation(raw_json: dict) -> PageObservation:
-    """把 ``observe --json`` 的原始 dict 解析成 :class:`PageObservation`。
-
-    Args:
-        raw_json: ``bsk observe --json`` 反序列化后的 dict。允许它不是 dict
-            （畸形数据），也允许缺字段。
-
-    Returns:
-        填好 ``title`` / ``refs`` / ``viewport`` 的观察结果。
-
-    Note:
-        ``ref_count`` 取"JSON 声明值"与"实际解析出的元素个数"的较大者：
-        JSON 缺字段时用实际值兜底，JSON 说页面有 100 个而 text 被截断只解析出
-        5 个时，则如实反映页面真实规模。
-    """
+    """把 ``observe`` / ``sync`` / ``open`` 的原始 dict 解析成 :class:`PageObservation`。"""
     observation = PageObservation.from_json(raw_json)
 
     if not isinstance(observation.text, str):
         observation.text = ""
     title, refs, viewport = parse_vom_text(observation.text)
+    state_meta = parse_state_header(observation.text)
 
-    observation.title = title
+    observation.title = title or observation.title
+    if not observation.url and state_meta.get("url"):
+        observation.url = state_meta["url"]
+    if not observation.observation_id and state_meta.get("obs"):
+        observation.observation_id = state_meta["obs"]
+    observation.is_diff = observation.is_diff or is_vom_diff(observation.text)
     observation.refs = refs
     observation.viewport = viewport
 
@@ -392,14 +410,7 @@ def parse_observation(raw_json: dict) -> PageObservation:
 
 
 def _extract_text_lines(text: str) -> list[str]:
-    """从 VOM 文本里抽出"给人看的正文行"。
-
-    会丢掉：``@vom`` / ``@view`` / ``@layers`` 头部标记、``L1 page`` 层声明、
-    ``RootWebArea`` 行（标题已单列）、``@eN`` 元素行（refs 已单列）。
-
-    还会做相邻去重：实测 ``paragraph "X"`` 下面紧跟的
-    ``StaticText "X"`` 内容一字不差，不去重的话摘要凭空大一倍。
-    """
+    """从 VOM 文本里抽出"给人看的正文行"。"""
     if not isinstance(text, str) or not text:
         return []
 
@@ -410,6 +421,8 @@ def _extract_text_lines(text: str) -> list[str]:
         if not stripped:
             continue
         if stripped.startswith(("@vom", "@view", "@layers")):
+            continue
+        if _RE_STATE_HEADER.match(stripped):
             continue
         if _RE_LAYER.match(stripped):
             continue
@@ -426,6 +439,68 @@ def _extract_text_lines(text: str) -> list[str]:
     return out
 
 
+def _format_ref_line(ref: PageRef) -> str:
+    """渲染单个可交互元素行（包含 VOM v2 的 field/ctx 提示）。"""
+    role = ref.role or "未知角色"
+    extras: list[str] = []
+    if ref.field_label:
+        extras.append(f"[field: {ref.field_label}]")
+    if ref.context:
+        extras.append(f"[ctx: {ref.context}]")
+    if ref.target:
+        extras.append(f"→ {ref.target}")
+    suffix = ("  " + " ".join(extras)) if extras else ""
+    return f'  @{ref.ref} {role} "{ref.name}"{suffix}'
+
+
+def _summarize_vom_diff(
+    text: str,
+    title: str,
+    refs: list[PageRef],
+    *,
+    limit: int,
+) -> str:
+    """把 ``@vom-diff 1`` 增量补丁紧凑呈现给模型，不丢弃增删行。"""
+    state_meta = parse_state_header(text)
+    header_lines: list[str] = ["增量变化（@vom-diff 1，其余未变部分沿用上一次页面内容）："]
+    if title:
+        header_lines.append(f"标题：{title}")
+    if state_meta.get("url"):
+        header_lines.append(f"地址：{state_meta['url']}")
+    if state_meta.get("obs"):
+        header_lines.append(f"观察版本：{state_meta['obs']}")
+    if refs:
+        header_lines.append(f"本次增量涉及的可交互元素（{len(refs)} 个）：")
+        for ref in refs[:MAX_REFS_SHOWN]:
+            header_lines.append(_format_ref_line(ref))
+
+    header = "\n".join(header_lines)
+    budget = limit - len(header) - len(TRUNCATION_NOTE) - 2
+    diff_lines: list[str] = []
+    used = 0
+    truncated = False
+    for raw_line in text[:MAX_TEXT_CHARS].splitlines()[:MAX_LINES]:
+        stripped = raw_line.rstrip()
+        if not stripped or stripped.strip().startswith("@vom-diff") or _RE_STATE_HEADER.match(stripped):
+            continue
+        safe = _finalize(stripped, MAX_LINE_CHARS)
+        cost = len(safe) + 1
+        if used + cost > budget:
+            truncated = True
+            break
+        diff_lines.append(safe)
+        used += cost
+
+    result = header
+    if diff_lines:
+        result += "\n\n" + "\n".join(diff_lines)
+    if truncated:
+        result += "\n" + TRUNCATION_NOTE
+    if len(result) > limit:
+        result = result[:limit]
+    return result
+
+
 def summarize(
     text: str,
     title: str,
@@ -433,25 +508,7 @@ def summarize(
     *,
     max_chars: int = 3000,
 ) -> str:
-    """生成给 LLM 看的紧凑页面摘要。
-
-    Args:
-        text: VOM 文本原文，用于抽取可见正文。
-        title: 页面标题，来自 :func:`parse_vom_text`。
-        refs: 可交互元素列表，来自 :func:`parse_vom_text`。
-        max_chars: 返回字符串的最大字符数（不是字节数）。默认 3000 字符，
-            对这个规模的中文文本约合 2000 左右 token，塞进上下文是安全的。
-
-    Returns:
-        摘要文本。长度保证不超过 ``max_chars`` —— 这一点是硬保证，
-        因为整棵 VOM 树可能有几万字符，直接塞给 LLM 会撑爆上下文。
-        一旦发生截断，末尾一定带 :data:`TRUNCATION_NOTE` 提示
-        （``max_chars`` 小到连提示都放不下时例外，此时只做硬截断）。
-
-    Note:
-        本函数是纯函数，不改动传入的 ``refs``，也不依赖任何全局状态。
-    """
-    # --- 参数归一化：外部传进来的东西可能是任何类型 ---
+    """生成给 LLM 看的紧凑页面摘要（兼容 VOM v1、VOM v2 与 ``@vom-diff 1``）。"""
     try:
         limit = int(max_chars)
     except (TypeError, ValueError):
@@ -471,10 +528,20 @@ def summarize(
         refs = []
     safe_refs = [r for r in refs if isinstance(r, PageRef)]
 
-    # --- 头部：标题 / 视口 / 元素清单 ---
+    # @vom-diff 1 走增量摘要分支，避免把 diff 误压成"没有发现可交互元素"。
+    if is_vom_diff(text):
+        return _summarize_vom_diff(text, title, safe_refs, limit=limit)
+
+    state_meta = parse_state_header(text)
+
+    # --- 头部：标题 / 地址 / 视口 / 元素清单 ---
     header_lines: list[str] = []
     if title:
         header_lines.append(f"标题：{title}")
+    if state_meta.get("url"):
+        header_lines.append(f"地址：{state_meta['url']}")
+    if state_meta.get("obs"):
+        header_lines.append(f"观察版本：{state_meta['obs']}")
 
     mv = _RE_VIEW.search(text) if text else None
     if mv:
@@ -483,9 +550,7 @@ def summarize(
     if safe_refs:
         header_lines.append(f"可交互元素（共 {len(safe_refs)} 个，用 @ref 引用）：")
         for ref in safe_refs[:MAX_REFS_SHOWN]:
-            role = ref.role or "未知角色"
-            target = f"  → {ref.target}" if ref.target else ""
-            header_lines.append(f'  @{ref.ref} {role} "{ref.name}"{target}')
+            header_lines.append(_format_ref_line(ref))
         hidden = len(safe_refs) - MAX_REFS_SHOWN
         if hidden > 0:
             header_lines.append(f"  ……还有 {hidden} 个元素未列出")
@@ -495,13 +560,12 @@ def summarize(
     header = "\n".join(header_lines)
 
     # --- 正文：按行填充，塞不下就停 ---
-    # 预算里先给截断提示留出位置，否则提示本身会把总长顶出上限。
     budget = limit - len(header) - len(TRUNCATION_NOTE) - 2
     body: list[str] = []
     used = 0
     truncated = False
     for line in _extract_text_lines(text):
-        cost = len(line) + 1  # +1 是行尾换行
+        cost = len(line) + 1
         if used + cost > budget:
             truncated = True
             break
@@ -514,7 +578,6 @@ def summarize(
     if truncated:
         result += "\n" + TRUNCATION_NOTE
 
-    # 最后一道保险：无论如何都不许超过 max_chars
     if len(result) > limit:
         result = result[:limit]
     return result

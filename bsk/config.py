@@ -34,12 +34,18 @@ __all__ = [
     "COMMAND_TIMEOUT_MAX_SEC",
     "COMMAND_TIMEOUT_MIN_SEC",
     "DEFAULT_ADMIN_ONLY",
+    "DEFAULT_ALLOWED_UPLOAD_DIRS",
     "DEFAULT_BROWSER_INSTANCE_ID",
     "DEFAULT_BSK_PATH",
     "DEFAULT_COMMAND_TIMEOUT_SEC",
     "DEFAULT_ENABLED",
+    "DEFAULT_ENABLE_DOWNLOAD",
     "DEFAULT_ENABLE_EVALUATE",
+    "DEFAULT_ENABLE_RECIPE",
+    "DEFAULT_ENABLE_RECORD",
     "DEFAULT_ENABLE_REQUEST_ID",
+    "DEFAULT_ENABLE_UPLOAD",
+    "DEFAULT_ENABLE_VIDEO",
     "DEFAULT_EVALUATE_REQUIRE_ADMIN",
     "DEFAULT_FULLPAGE_TIMEOUT_SEC",
     "DEFAULT_IDLE_RELEASE_SEC",
@@ -47,6 +53,8 @@ __all__ = [
     "DEFAULT_LAZY_DEBUG_TOOL",
     "DEFAULT_LEGACY_FRINGE_TOOLS",
     "DEFAULT_LEGACY_TOOLS",
+    "DEFAULT_MANAGE_DAEMON",
+    "DEFAULT_MAX_DOWNLOAD_MB",
     "DEFAULT_MAX_PAGE_CHARS",
     "DEFAULT_MAX_SESSIONS",
     "DEFAULT_SCREENSHOT_DIR",
@@ -58,6 +66,8 @@ __all__ = [
     "FULLPAGE_TIMEOUT_MIN_SEC",
     "IDLE_RELEASE_MAX_SEC",
     "IDLE_RELEASE_MIN_SEC",
+    "MAX_DOWNLOAD_MB_MAX",
+    "MAX_DOWNLOAD_MB_MIN",
     "MAX_PAGE_CHARS_MAX",
     "MAX_PAGE_CHARS_MIN",
     "MAX_SESSIONS_MAX",
@@ -254,6 +264,30 @@ DEFAULT_FULLPAGE_TIMEOUT_SEC = 120.0
 AstrBot 的 ``tool_call_timeout`` 限制的也是工具执行耗时，不包含模型出 token
 的时间。所以"模型很慢"不是调大它的理由 —— 页面特别慢、网络特别差才是。
 """
+
+DEFAULT_ENABLE_UPLOAD = False
+"""是否允许网页上传本地文件（``bsk upload``）。默认关闭，开启后仍严格受目录白名单保护。"""
+
+DEFAULT_ALLOWED_UPLOAD_DIRS: tuple[str, ...] = ()
+"""允许网页上传文件的额外本地目录白名单（留空时仅放行插件数据目录下的 ``uploads`` 目录）。"""
+
+DEFAULT_ENABLE_DOWNLOAD = True
+"""是否允许捕获网页下载文件（``bsk download``，强制落盘到安全沙箱目录）。"""
+
+DEFAULT_MAX_DOWNLOAD_MB = 50
+"""单次下载文件的最大体积（MB），默认 50MB。"""
+
+DEFAULT_MANAGE_DAEMON = False
+"""是否由插件托管前台 ``bsk daemon start --foreground``（Windows 受限环境可选）。"""
+
+DEFAULT_ENABLE_VIDEO = False
+"""是否启用网页录屏工具 ``bsk_video``（静态注册，默认关闭）。"""
+
+DEFAULT_ENABLE_RECORD = False
+"""是否启用用户操作录制工具 ``bsk_record``（静态注册，默认关闭）。"""
+
+DEFAULT_ENABLE_RECIPE = False
+"""是否启用工作流配方回放工具 ``bsk_recipe``（静态注册，默认关闭）。"""
 
 # --------------------------------------------------------------------------
 # 取值边界与外部约束
@@ -479,8 +513,16 @@ COMMAND_TIMEOUT_MAX_SEC = 110.0
 """
 
 IDLE_RELEASE_MIN_SEC = 60.0
-IDLE_RELEASE_MAX_SEC = 299.0
-"""空闲释放的夹取区间。上界必须严格小于 ``BSK_SESSION_RECLAIM_SEC``。"""
+IDLE_RELEASE_MAX_SEC = 3600.0
+"""空闲释放的夹取区间（秒）。
+
+自 bsk 0.6.0+ 起支持通过环境变量 ``BSK_SESSION_IDLE`` 动态延长 daemon 的会话回收时间，
+本插件会自动把 ``BSK_SESSION_IDLE`` 设为 ``idle_release_sec + 60`` 秒，解除旧版 299 秒硬上限。
+"""
+
+MAX_DOWNLOAD_MB_MIN = 1
+MAX_DOWNLOAD_MB_MAX = 500
+"""单次下载文件大小上限的夹取区间（MB）。"""
 
 FULLPAGE_TIMEOUT_MIN_SEC = 30.0
 FULLPAGE_TIMEOUT_MAX_SEC = 600.0
@@ -649,6 +691,28 @@ def _parse_allowed_users(value: Any) -> tuple[str, ...]:
     return tuple(result)
 
 
+def _parse_dir_list(value: Any) -> tuple[str, ...]:
+    """解析目录白名单（list / 换行或分号分隔字符串），去空去重，永不抛异常。"""
+    if isinstance(value, str):
+        raw_items: list[Any] = [p for part in value.splitlines() for p in part.split(";")]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        raw_items = list(value)
+    else:
+        return ()
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        out.append(cleaned)
+    return tuple(out)
+
+
 def _parse_session_scope(value: Any) -> str:
     """解析会话隔离粒度，只接受 ``umo`` / ``user``，其余回退默认值。
 
@@ -796,17 +860,31 @@ class Settings:
     """
 
     lazy_debug_tool: bool
-    """``bsk_debug`` 是否改成按需加载。默认 ``True``。
+    """``bsk_debug`` 延迟发现兼容开关（默认 ``True``，静态注册以保护 KV 缓存）。"""
 
-    True：``bsk_debug`` 加载插件时**不注册**给模型，模型要先调常驻的
-    ``bsk_load_tools``（``action="debug"``）才能在这一轮里用它。
-    False：一直注册，模型随时能调试，但每轮都付那 4431 字符的 schema。
+    enable_upload: bool
+    """是否允许网页上传本地文件（默认 ``False``）。"""
 
-    ``bsk_load_tools`` 两种情况下都注册。这是一项纯**省上下文**的开关，
-    不影响任何能力的有无，只影响"要不要先加载一步"。
+    allowed_upload_dirs: tuple[str, ...]
+    """允许网页上传文件的额外本地目录白名单（留空时仅允许插件数据目录下的 ``uploads`` 目录）。"""
 
-    详见 :data:`DEFAULT_LAZY_DEBUG_TOOL`。
-    """
+    enable_download: bool
+    """是否允许捕获网页下载文件（默认 ``True``，强制落盘到安全沙箱目录）。"""
+
+    max_download_mb: int
+    """单次下载文件体积上限（MB），夹取到 ``[1, 500]``。"""
+
+    manage_daemon: bool
+    """是否由插件托管前台 ``bsk daemon start --foreground``（默认 ``False``）。"""
+
+    enable_video: bool
+    """是否启用网页录屏工具 ``bsk_video``（静态注册，默认 ``False``）。"""
+
+    enable_record: bool
+    """是否启用用户操作录制工具 ``bsk_record``（静态注册，默认 ``False``）。"""
+
+    enable_recipe: bool
+    """是否启用工作流配方回放工具 ``bsk_recipe``（静态注册，默认 ``False``）。"""
 
 
 def parse_settings(raw: dict | None, *, data_dir: str = "") -> Settings:
@@ -912,6 +990,22 @@ def parse_settings(raw: dict | None, *, data_dir: str = "") -> Settings:
         lazy_debug_tool=_as_bool(
             raw.get("lazy_debug_tool"), DEFAULT_LAZY_DEBUG_TOOL
         ),
+        enable_upload=_as_bool(raw.get("enable_upload"), DEFAULT_ENABLE_UPLOAD),
+        allowed_upload_dirs=_parse_dir_list(raw.get("allowed_upload_dirs")),
+        enable_download=_as_bool(
+            raw.get("enable_download"), DEFAULT_ENABLE_DOWNLOAD
+        ),
+        max_download_mb=int(
+            _clamp(
+                _as_int(raw.get("max_download_mb"), DEFAULT_MAX_DOWNLOAD_MB),
+                MAX_DOWNLOAD_MB_MIN,
+                MAX_DOWNLOAD_MB_MAX,
+            )
+        ),
+        manage_daemon=_as_bool(raw.get("manage_daemon"), DEFAULT_MANAGE_DAEMON),
+        enable_video=_as_bool(raw.get("enable_video"), DEFAULT_ENABLE_VIDEO),
+        enable_record=_as_bool(raw.get("enable_record"), DEFAULT_ENABLE_RECORD),
+        enable_recipe=_as_bool(raw.get("enable_recipe"), DEFAULT_ENABLE_RECIPE),
     )
 
 
@@ -947,12 +1041,11 @@ def validate_settings(s: Settings) -> list[str]:
         )
 
     idle = _num(s.idle_release_sec)
-    if idle is not None and idle >= BSK_SESSION_RECLAIM_SEC:
+    if idle is not None and idle > IDLE_RELEASE_MAX_SEC:
         problems.append(
-            f"`idle_release_sec` 设成了 {idle:g} 秒，但 bsk 自己会在会话空闲 5 分钟"
-            f"（{BSK_SESSION_RECLAIM_SEC:g} 秒）时把会话回收掉，所以设得再大也没有用："
-            "插件会拿着一个已经被回收的会话去操作，失败后再重建，白多一次往返。"
-            f"建议设在 {DEFAULT_IDLE_RELEASE_SEC:g} 秒以内（插件最多只接受 299 秒）。"
+            f"`idle_release_sec` 设成了 {idle:g} 秒，超过了插件允许的最大值 "
+            f"{IDLE_RELEASE_MAX_SEC:g} 秒（1 小时）。过长的空闲保留会长时间占用浏览器窗口，"
+            f"建议设在 {DEFAULT_IDLE_RELEASE_SEC:g} 秒左右。"
         )
 
     if not s.admin_only:
@@ -1008,5 +1101,14 @@ def validate_settings(s: Settings) -> list[str]:
             "始终可用。也就是说，这份白名单会让名单里的非管理员也能操作浏览器。"
             "如果不希望这样，请清空 `allowed_users`。"
         )
+
+    if _as_bool(getattr(s, "enable_upload", False), False):
+        upload_dirs = _parse_dir_list(getattr(s, "allowed_upload_dirs", ()))
+        if upload_dirs:
+            shown_dirs = "、".join(upload_dirs[:3]) + ("…" if len(upload_dirs) > 3 else "")
+            problems.append(
+                f"【安全提醒】`enable_upload` 已开启，额外放行的上传目录：{shown_dirs}。"
+                "请确认这些目录不包含配置文件、密钥或个人隐私文件。"
+            )
 
     return problems

@@ -838,6 +838,7 @@ class SessionManager:
                 target_tab = extract_target_tab_id(raw_args)
                 used_receipt: CoopReceipt | None = None
                 used_bootstrap = False
+                effective_mode = coop_mode
                 try:
                     effective_args, used_receipt, used_bootstrap = (
                         await self._prepare_coop_args(
@@ -848,6 +849,13 @@ class SessionManager:
                             timeout=effective_timeout,
                         )
                     )
+                    if (
+                        self._coop_capability is not None
+                        and self._coop_capability.supports_relaxed_unshared
+                    ):
+                        effective_mode = classify_command_coop(
+                            raw_args, relaxed_unshared=True
+                        )
                     result = await self._runner.run_or_raise(
                         effective_args, timeout=effective_timeout
                     )
@@ -914,10 +922,11 @@ class SessionManager:
                 self._record_coop_success(
                     entry,
                     raw_args,
-                    mode=coop_mode,
+                    mode=effective_mode,
                     tab_id=target_tab,
                     used_receipt=used_receipt,
                 )
+                self._ingest_response_receipt(entry, result.data, requested_tab_id=target_tab)
                 self._touch(entry)
                 return result
 
@@ -944,6 +953,35 @@ class SessionManager:
             return False
         receipt = entry.coop_receipts.get(tab_id)
         return receipt is not None and receipt.has_valid_context()
+
+    def clear_uncertain(self, key: str) -> bool:
+        """在 ``bsk ledger resolve`` 成功核销后解除该会话本地的不确定写保护。"""
+        entry = self._entries.get(key)
+        if entry is None or entry.closed or not entry.session.uncertain:
+            return False
+        entry.session.uncertain = False
+        self._logger.info("已解除会话 %s 的不确定写保护状态", key)
+        return True
+
+    @classmethod
+    def _ingest_response_receipt(
+        cls,
+        entry: _Entry,
+        data: Any,
+        *,
+        requested_tab_id: int | None = None,
+    ) -> None:
+        """若命令返回（如 ``bsk open`` / ``bsk sync`` / ``bsk plan``）自带新凭证，顺手更新本地缓存。"""
+        if not isinstance(data, dict):
+            return
+        candidate: Any = data
+        if "context_id" not in data and isinstance(data.get("sync"), dict):
+            candidate = data["sync"]
+        receipt = CoopReceipt.from_sync_json(candidate)
+        if receipt is not None:
+            cls._store_receipt(entry, receipt, requested_tab_id=requested_tab_id)
+            entry.had_sync = True
+            entry.bootstrap_blank = False
 
     async def sync_cooperation(
         self,
@@ -1817,6 +1855,11 @@ class SessionManager:
         cap = await self.cooperation_capability()
         if not cap.supported:
             return raw_args, None, False
+
+        if cap.supports_relaxed_unshared:
+            mode = classify_command_coop(raw_args, relaxed_unshared=True)
+            if mode == COOP_MODE_NONE:
+                return raw_args, None, False
 
         receipt = entry.coop_receipts.get(tab_id)
         if (

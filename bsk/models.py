@@ -83,6 +83,8 @@ class BrowserInstance:
     browser_name: str = ""
     browser_version: str = ""
     extension_version: str = ""
+    extension_protocol_version: str = ""
+    engine: str = ""
     label: str = ""
     session_count: int = 0
     unresponsive: bool = False
@@ -98,6 +100,8 @@ class BrowserInstance:
             browser_name=_as_str(raw.get("browser_name")),
             browser_version=_as_str(raw.get("browser_version")),
             extension_version=_as_str(raw.get("extension_version")),
+            extension_protocol_version=_as_str(raw.get("extension_protocol_version")),
+            engine=_as_str(raw.get("engine")),
             label=_as_str(raw.get("label")),
             session_count=_as_int(raw.get("session_count")),
             unresponsive=_as_bool(raw.get("unresponsive")),
@@ -183,16 +187,16 @@ class PageRef:
     target: str = ""
     """方括号里的附加信息，例如链接的 ``[→ iana.org]``。"""
 
+    field_label: str = ""
+    """VOM v2 ``[field: "..."]`` 字段标签（若有）。"""
+
+    context: str = ""
+    """VOM v2 ``[ctx: ...]`` 上下文标签（若有）。"""
+
 
 @dataclass(slots=True)
 class PageObservation:
-    """一次 ``observe`` 的结果。
-
-    Note:
-        ``observe`` 返回的是带标记的缩进文本树，不是结构化 JSON。
-        标题、元素等都要从 ``text`` 里解析出来 —— bsk 没有独立的
-        ``title`` / ``url`` 字段。
-    """
+    """一次 ``observe`` / ``sync`` / ``open`` 的结果。"""
 
     text: str = ""
     refs: list[PageRef] = field(default_factory=list)
@@ -200,6 +204,21 @@ class PageObservation:
     tab_id: int = 0
     truncated: bool = False
     title: str = ""
+    url: str = ""
+    """VOM v2 ``[state ... url="..."]`` 或 JSON 顶层携带的页面地址。"""
+
+    observation_id: str = ""
+    """观察编号（如 ``o1`` / 顶层 ``observation_id``）。"""
+
+    is_diff: bool = False
+    """是否为 ``@vom-diff 1`` 增量文本补丁。"""
+
+    unchanged: bool = False
+    """紧凑同步时页面未发生变化。"""
+
+    saved_path: str = ""
+    """使用 ``--save-full`` 或长页索引时保存的完整观察文件路径。"""
+
     viewport: tuple[int, int] | None = None
     """``@view`` 里的视口尺寸（CSS px）。
 
@@ -211,20 +230,27 @@ class PageObservation:
     """续读游标（``observe --json`` 的 ``next_cursor``），空串表示没有更多。
 
     拿到非空值时，把它原样作为下一次 ``observe`` 的 ``cursor`` 传回来，
-    就能接着读这次被截断的内容。**必须让模型看到它**，否则分页是死胡同：
-    模型只知道"内容被截断了"，却无从续读。
+    就能接着读这次被截断的内容。必须让模型看到它，否则分页是死胡同。
     """
 
     @classmethod
     def from_json(cls, raw: Any) -> PageObservation:
-        """从 ``observe --json`` 的输出构造（``text`` 的解析在 pages.py 里做）。"""
+        """从 ``observe`` / ``sync`` / ``open`` 的 ``--json`` 输出构造。"""
         if not isinstance(raw, dict):
             return cls()
+        text = _as_str(raw.get("text"))
+        if not text:
+            text = _as_str(raw.get("vom_diff")) or _as_str(raw.get("diff")) or _as_str(raw.get("preview"))
         return cls(
-            text=_as_str(raw.get("text")),
+            text=text,
             ref_count=_as_int(raw.get("ref_count")),
             tab_id=_as_int(raw.get("tab_id")),
             truncated=_as_bool(raw.get("truncated")),
+            url=_as_str(raw.get("url")),
+            observation_id=_as_str(raw.get("observation_id")),
+            is_diff=_as_bool(raw.get("is_diff")) or text.lstrip().startswith("@vom-diff"),
+            unchanged=_as_bool(raw.get("unchanged")) or _as_str(raw.get("kind")).lower() == "unchanged",
+            saved_path=_as_str(raw.get("saved_path") or raw.get("saved_full_path")),
             next_cursor=_as_str(raw.get("next_cursor")),
         )
 

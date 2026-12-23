@@ -89,10 +89,20 @@ _TARGETED_COMMANDS: frozenset[str] = frozenset(
         "blur",
         "fill",
         "select",
+        "upload",
+        "download",
     }
 )
 
 _STRICT_COMMANDS: frozenset[str] = frozenset(
+    {
+        "navigate-back",
+        "navigate-forward",
+        "reload",
+    }
+)
+
+_RELAXED_UNSHARED_NAV_COMMANDS: frozenset[str] = frozenset(
     {
         "navigate-back",
         "navigate-forward",
@@ -134,6 +144,25 @@ _COMMAND_VALUE_FLAGS: dict[str, frozenset[str]] = {
     "fill": frozenset({"--value"}),
     "select": frozenset({"--value"}),
     "press": frozenset({"--hold-ms"}),
+    "drag": frozenset(
+        {
+            "--mode",
+            "--to",
+            "--dx",
+            "--dy",
+            "--from-offset-x",
+            "--from-offset-y",
+            "--to-offset-x",
+            "--to-offset-y",
+            "--observation-id",
+            "--button",
+            "--modifiers",
+            "--hold",
+            "--duration",
+        }
+    ),
+    "upload": frozenset({"--file", "--mode"}),
+    "download": frozenset({"--out"}),
     "navigate": frozenset({"--wait-until"}),
     "tab": frozenset({"--url", "--index"}),
     "debug": frozenset(
@@ -178,13 +207,16 @@ class CooperationCapability:
 
     - ``bsk <= 0.3.3``：``supported=False``；
     - ``bsk 0.4.0``：``supported=True, supports_observation=False, supports_policy=False``；
-    - ``bsk >= 0.4.1``（含 ``0.4.2`` / ``0.5.0``）：四项均为 ``True``。
+    - ``bsk 0.4.1–0.6.x``：前四项为 ``True``；
+    - ``bsk >= 0.7.0/0.7.1``：额外支持 ``--expect``、``--save-full`` 与非共享标签页免 observation 规则。
     """
 
     supported: bool = False
     supports_observation: bool = False
     supports_settle: bool = False
     supports_policy: bool = False
+    supports_expect: bool = False
+    supports_relaxed_unshared: bool = False
 
     @classmethod
     def from_help_text(cls, stdout: str) -> CooperationCapability:
@@ -201,6 +233,8 @@ class CooperationCapability:
             supports_observation="--observation" in text,
             supports_settle="--settle" in text,
             supports_policy="--policy" in text,
+            supports_expect="--expect" in text,
+            supports_relaxed_unshared="--save-full" in text or "--baseline" in text,
         )
 
 
@@ -310,8 +344,17 @@ def _positional_args(args: Sequence[str], *, cmd: str) -> list[str]:
     return positionals
 
 
-def classify_command_coop(args: Sequence[str]) -> str:
+def classify_command_coop(
+    args: Sequence[str], *, relaxed_unshared: bool = False
+) -> str:
     """按命令形态判定它对协作凭证的需求级别。
+
+    Args:
+        args: bsk 子命令参数列表。
+        relaxed_unshared: 是否启用 bsk 0.7.1（PR #925）的非共享 Agent Window
+            标签页放宽规则：``navigate`` / ``back`` / ``forward`` / ``reload`` /
+            ``tab close`` 与相对偏移 ``drag`` 不再强制要求 ``--observation``，
+            仅需 ``--context``（即 ``COOP_MODE_TARGETED``），大幅减少无效往返。
 
     Returns:
         ``COOP_MODE_NONE`` / ``COOP_MODE_TARGETED`` /
@@ -326,7 +369,22 @@ def classify_command_coop(args: Sequence[str]) -> str:
         return COOP_MODE_TARGETED
 
     if cmd in _STRICT_COMMANDS:
+        if relaxed_unshared and cmd in _RELAXED_UNSHARED_NAV_COMMANDS:
+            return COOP_MODE_TARGETED
         return COOP_MODE_STRICT
+
+    if cmd == "drag":
+        is_relative = (
+            (_has_flag(args, "--dx") or _has_flag(args, "--dy"))
+            and not _has_flag(args, "--to")
+            and len(_positional_args(args, cmd="drag")) < 2
+        )
+        if is_relative:
+            return COOP_MODE_TARGETED if relaxed_unshared else COOP_MODE_STRICT
+        return COOP_MODE_TARGETED
+
+    if cmd in ("plan", "step"):
+        return COOP_MODE_TARGETED
 
     if cmd == "click":
         # Canvas 视觉点击没有 DOM 接收者，bsk 强制要求严格观察凭证。
@@ -363,8 +421,8 @@ def classify_command_coop(args: Sequence[str]) -> str:
     if cmd == "navigate":
         pos = _positional_args(args, cmd="navigate")
         if pos and pos[0] in ("back", "forward"):
-            return COOP_MODE_STRICT
-        return COOP_MODE_STRICT_BOOTSTRAP
+            return COOP_MODE_TARGETED if relaxed_unshared else COOP_MODE_STRICT
+        return COOP_MODE_TARGETED if relaxed_unshared else COOP_MODE_STRICT_BOOTSTRAP
 
     if cmd == "window":
         pos = _positional_args(args, cmd="window")
@@ -378,7 +436,7 @@ def classify_command_coop(args: Sequence[str]) -> str:
     if cmd == "tab":
         pos = _positional_args(args, cmd="tab")
         if pos and pos[0] == "close":
-            return COOP_MODE_STRICT_BOOTSTRAP
+            return COOP_MODE_TARGETED if relaxed_unshared else COOP_MODE_STRICT_BOOTSTRAP
         return COOP_MODE_NONE
 
     if cmd == "debug":
@@ -419,7 +477,7 @@ def has_snapshot_ref_target(args: Sequence[str]) -> bool:
     if ref_flag and _REF_TOKEN_RE.match(ref_flag):
         return True
     cmd = str(args[0])
-    if cmd in _TARGETED_COMMANDS or cmd in ("click", "wheel"):
+    if cmd in _TARGETED_COMMANDS or cmd in ("click", "wheel", "drag"):
         pos = _positional_args(args, cmd=cmd)
         if pos and _REF_TOKEN_RE.match(pos[0].strip()):
             return True
@@ -492,22 +550,39 @@ def attach_coop_flags(
 
 
 def extract_sync_observation(data: Any) -> dict[str, Any] | None:
-    """从 ``cooperate sync --json`` 响应里取出内嵌的 VOM 观察载荷（仅 baseline 形态有）。
+    """从 ``cooperate sync`` / ``bsk open`` / ``bsk sync`` / ``bsk plan`` 响应取出内嵌的 VOM 载荷。
 
-    ``kind == "baseline"`` 时响应里自带完整 ``observation``（``{text, ref_count, tab_id, ...}``），
-    可直接交给 ``pages.parse_observation``，省掉一次额外的 ``bsk observe`` 往返；
-    ``kind == "unchanged"`` / ``"delta"`` 时没有该字段，返回 None。
+    兼容三种形态：
+    1. 嵌套 ``observation: {text, ref_count, tab_id, ...}``（``baseline`` 形态）；
+    2. 嵌套 ``sync.observation``（``bsk plan`` / ``bsk step`` 组合返回形态）；
+    3. 顶层 ``vom_diff`` / ``text``（0.7.x 紧凑输出形态）。
     """
     if not isinstance(data, dict):
         return None
     obs = data.get("observation")
-    if not isinstance(obs, dict):
-        return None
-    if not isinstance(obs.get("text"), str):
-        return None
-    # 顶层有 tab_id 而嵌套块缺失时顺手补上，不修改原字典。
-    if "tab_id" not in obs and isinstance(data.get("tab_id"), int):
+    if not isinstance(obs, dict) and isinstance(data.get("sync"), dict):
+        sync_node = data["sync"]
+        obs = sync_node.get("observation")
+        if not isinstance(obs, dict) and isinstance(
+            sync_node.get("vom_diff") or sync_node.get("text"), str
+        ):
+            obs = sync_node
+    if isinstance(obs, dict) and isinstance(obs.get("text"), str):
         merged = dict(obs)
-        merged["tab_id"] = data["tab_id"]
+        if "tab_id" not in merged and isinstance(data.get("tab_id"), int):
+            merged["tab_id"] = data["tab_id"]
+        if "url" not in merged and isinstance(data.get("url"), str):
+            merged["url"] = data["url"]
+        if "observation_id" not in merged and isinstance(data.get("observation_id"), str):
+            merged["observation_id"] = data["observation_id"]
+        if "saved_path" not in merged and isinstance(
+            data.get("saved_path") or data.get("saved_full_path"), str
+        ):
+            merged["saved_path"] = data.get("saved_path") or data.get("saved_full_path")
         return merged
-    return obs
+    # 0.7.x 紧凑 diff 形态（顶层直接给出 vom_diff 或 text）
+    if isinstance(data.get("vom_diff"), str) or (
+        isinstance(data.get("text"), str) and data.get("text")
+    ):
+        return dict(data)
+    return None

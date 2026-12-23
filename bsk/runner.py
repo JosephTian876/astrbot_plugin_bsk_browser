@@ -80,27 +80,28 @@ async def _drain(stream: asyncio.StreamReader | None, sink: list[bytes]) -> None
         return
 
 
-def _build_env() -> dict[str, str]:
+def _build_env(
+    *,
+    session_idle_sec: float | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, str]:
     """构造子进程环境变量。
 
     - ``BSK_CANCEL_ON_STDIN_CLOSE=1`` —— Windows 上必需。
-      没有它，关闭 stdin 不会触发 bsk 的取消逻辑，我们的优雅取消就形同虚设，
-      最后只能硬 kill（会跳过浏览器端的收尾）。
-
-      ⚠️ 正因为设了它，执行期间绝不能关 stdin：bsk 会把"stdin 被关"
-      理解成"用户按了 Ctrl-C"，从而把正在执行的命令取消掉。
-      所以本模块不使用 ``proc.communicate()``（它会立刻关 stdin），
-      改为自己并发读取两个管道。详见 ``run()`` 的说明。
-
-    - ``PYTHONIOENCODING`` / ``PYTHONUTF8`` 只是双保险：bsk 是 Rust 程序，
-      本身不受影响，但万一它内部调用了 Python 工具链就有用。
-    - 不设置 ``BSK_AUTO_START``：保持默认行为（允许 bsk 自动拉起 daemon）。
-      AstrBot 是常驻服务，让 bsk 自己管 daemon 生命周期最省事。
+    - ``BSK_SESSION_IDLE`` —— 当配置了 ``session_idle_sec`` 时透传给 bsk 0.6.0+，
+      使 bsk 侧的会话空闲回收阈值与插件侧 ``idle_release_sec`` 联动，
+      不再受旧版 300 秒硬编码限制。
+    - ``PYTHONIOENCODING`` / ``PYTHONUTF8`` 双保险。
     """
     env = dict(os.environ)
     env["BSK_CANCEL_ON_STDIN_CLOSE"] = "1"
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("PYTHONUTF8", "1")
+    if session_idle_sec is not None and session_idle_sec > 0:
+        env["BSK_SESSION_IDLE"] = f"{int(session_idle_sec)}s"
+    if extra_env:
+        for k, v in extra_env.items():
+            env[str(k)] = str(v)
     return env
 
 
@@ -291,10 +292,17 @@ class BskRunner:
         bsk_path: str,
         default_timeout: float = 60.0,
         cancel_grace: float = DEFAULT_CANCEL_GRACE_SEC,
+        *,
+        session_idle_sec: float | None = None,
     ) -> None:
         self._configured_path = bsk_path
         self.default_timeout = max(1.0, float(default_timeout))
         self.cancel_grace = max(MIN_CANCEL_GRACE_SEC, float(cancel_grace))
+        self.session_idle_sec = (
+            float(session_idle_sec)
+            if session_idle_sec is not None and float(session_idle_sec) > 0
+            else None
+        )
         self._resolved: str | None = None
 
     def resolve(self) -> str:
@@ -313,6 +321,7 @@ class BskRunner:
         *,
         timeout: float | None = None,
         expect_json: bool = True,
+        extra_env: dict[str, str] | None = None,
     ) -> BskResult:
         """执行一条 bsk 命令。
 
@@ -344,7 +353,10 @@ class BskRunner:
                 stderr=asyncio.subprocess.PIPE,
                 # stdin 保持打开（PIPE）但不写入 —— 见下面关于 communicate() 的说明。
                 stdin=asyncio.subprocess.PIPE,
-                env=_build_env(),
+                env=_build_env(
+                    session_idle_sec=self.session_idle_sec,
+                    extra_env=extra_env,
+                ),
                 **_subprocess_kwargs(),
             )
         except OSError as exc:

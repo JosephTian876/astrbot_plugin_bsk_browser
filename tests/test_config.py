@@ -80,10 +80,9 @@ class TestDefaults(unittest.TestCase):
         self.assertLess(cfg.DEFAULT_COMMAND_TIMEOUT_SEC, cfg.ASTRBOT_TOOL_TIMEOUT_LIMIT_SEC)
 
     def test_idle_release_below_bsk_reclaim(self) -> None:
-        """默认空闲释放必须早于 bsk 自己的 300 秒回收线。"""
+        """默认空闲释放仍早于 bsk 默认的 300 秒回收线；最大夹取上界在 BSK_SESSION_IDLE 联动下可达 3600 秒。"""
         self.assertLess(cfg.DEFAULT_IDLE_RELEASE_SEC, cfg.BSK_SESSION_RECLAIM_SEC)
-        # 夹取上界也必须严格小于回收线，否则"上限"本身就是个陷阱。
-        self.assertLess(cfg.IDLE_RELEASE_MAX_SEC, cfg.BSK_SESSION_RECLAIM_SEC)
+        self.assertEqual(cfg.IDLE_RELEASE_MAX_SEC, 3600.0)
 
     def test_command_timeout_max_below_astrbot_limit(self) -> None:
         self.assertLess(cfg.COMMAND_TIMEOUT_MAX_SEC, cfg.ASTRBOT_TOOL_TIMEOUT_LIMIT_SEC)
@@ -255,13 +254,13 @@ class TestClampingBounds(unittest.TestCase):
         self.assertEqual(parse_settings({"command_timeout_sec": 110}).command_timeout_sec, 110.0)
 
     def test_idle_release_clamped(self) -> None:
-        self.assertEqual(parse_settings({"idle_release_sec": 99999}).idle_release_sec, 299.0)
+        self.assertEqual(parse_settings({"idle_release_sec": 99999}).idle_release_sec, 3600.0)
         self.assertEqual(parse_settings({"idle_release_sec": 0}).idle_release_sec, 60.0)
         self.assertEqual(parse_settings({"idle_release_sec": -5}).idle_release_sec, 60.0)
-        # 夹取上界必须严格小于 bsk 的 300 秒回收线。
-        self.assertLess(parse_settings({"idle_release_sec": 1e9}).idle_release_sec, 300.0)
+        self.assertEqual(parse_settings({"idle_release_sec": 1e9}).idle_release_sec, 3600.0)
         self.assertEqual(parse_settings({"idle_release_sec": 60}).idle_release_sec, 60.0)
-        self.assertEqual(parse_settings({"idle_release_sec": 299}).idle_release_sec, 299.0)
+        self.assertEqual(parse_settings({"idle_release_sec": 600}).idle_release_sec, 600.0)
+        self.assertEqual(parse_settings({"idle_release_sec": 3600}).idle_release_sec, 3600.0)
 
     def test_max_sessions_clamped(self) -> None:
         self.assertEqual(parse_settings({"max_sessions": 999}).max_sessions, 10)
@@ -532,10 +531,10 @@ class TestValidateSettings(unittest.TestCase):
 
     def test_idle_release_over_bsk_reclaim_warns(self) -> None:
         s = parse_settings(None)
-        object.__setattr__(s, "idle_release_sec", 300.0)
+        object.__setattr__(s, "idle_release_sec", 4000.0)
         problems = validate_settings(s)
         self.assertTrue(any("idle_release_sec" in p for p in problems))
-        self.assertTrue(any("回收" in p or "300" in p for p in problems))
+        self.assertTrue(any("3600" in p or "1 小时" in p for p in problems))
 
     def test_admin_only_false_raises_security_warning(self) -> None:
         problems = validate_settings(parse_settings({"admin_only": False}))
