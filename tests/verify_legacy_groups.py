@@ -88,12 +88,13 @@ def record(name: str, ok: bool, detail: str = "") -> None:
     print(f"[{mark}] {name}" + (f" —— {detail}" if detail else ""))
 
 
-# 8 个新工具。写死在测试里（不从 main 里 import NEW_TOOL_NAMES）是刻意的：
-# 用被测代码的常量去算期望值，等于"两边一起错就测不出来"。
+# 10 个核心静态新工具（v0.4.0 新增 bsk_plan / bsk_ledger；bsk_video/record/recipe 为选配默认停用）。
 NEW_TOOLS: tuple[str, ...] = (
     "bsk_session",
     "bsk_page",
     "bsk_inspect",
+    "bsk_plan",
+    "bsk_ledger",
     "bsk_debug",
     "bsk_load_tools",
     "bsk_interact",
@@ -171,13 +172,13 @@ def check_group(
     )
     # 逐组单独报，失败时能一眼看出是哪一组的问题。
     record(
-        f"{label}：8 个新工具全部静态注册",
+        f"{label}：10 个核心新工具全部静态注册",
         set(NEW_TOOLS) <= got,
-        f"缺 {sorted((set(NEW_TOOLS) - set(LAZY_TOOLS)) - got)}",
+        f"缺 {sorted(set(NEW_TOOLS) - got)}",
     )
     record(
-        f"{label}：按需加载的工具默认不在注册表里",
-        not (set(LAZY_TOOLS) & got),
+        f"{label}：bsk_debug 保持静态注册（保护 KV 缓存）",
+        set(LAZY_TOOLS) <= got,
         f"实际命中 {sorted(set(LAZY_TOOLS) & got)}",
     )
     record(
@@ -241,8 +242,8 @@ async def main() -> int:
         }
     )
     record(
-        "6.1 enable_evaluate=true 时仍是 16 个（注册期不变）",
-        len(got) == 16,
+        "6.1 enable_evaluate=true 时仍是 18 个（10 核心 + 7 旧 + bsk_evaluate）",
+        len(got) == 18,
         f"实际 {len(got)} 个",
     )
     record(
@@ -265,9 +266,9 @@ async def main() -> int:
         f"实际 {'在' if 'bsk_load_tools' in got else '不在'}",
     )
     record(
-        "7.3 lazy_debug_tool=false 时注册数与默认一致（13 个）",
-        len(got) == 13,
-        f"实际 {len(got)} 个（8 新 + 4 core + bsk_evaluate）",
+        "7.3 lazy_debug_tool=false 时注册数与默认一致（15 个）",
+        len(got) == 15,
+        f"实际 {len(got)} 个（10 新 + 4 core + bsk_evaluate）",
     )
 
     print("\n--- 8. lazy_debug_tool=true（显式）→ 与默认一致且 bsk_debug 静态注册 ---")

@@ -4,6 +4,35 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.4.0] - 2026-12-23
+
+全面对齐腾讯 BrowserSkill `bsk 0.7.1`（协议 `2.1`）的大版本架构升级：解除 `legacy_tools: false` 下的诊断与发图盲区、引入多步批处理 `bsk_plan` 与无 JS 结构化读取（`read`/`extract`/`view`）、原生弹窗/操作恢复、Intent WAL `bsk_ledger` 核销、全量 129 项 `RpcErrorReason` 映射、VOM v2 / `@vom-diff 1` 增量解析、严格上传白名单与下载沙箱、可选 Windows 前台 daemon 托管与 3 个选配静态扩展工具。**100% 启动期静态注册（零轮中 `func_tool` 修改，严格保护 LLM KV 前缀缓存），完全向后兼容既有配置。**
+
+### 新增
+
+- **诊断与截图发图全面合入主工具（彻底解除对旧工具的依赖）**：
+  - `bsk_session` 新增 `status` 与 `browsers`（支持非管理员只读自助排查），并完整透出 `cli_version`、`protocol_version`、`extension_version`、`extension_protocol_version`、`engine`、`version_skew_browsers`、`last_protocol_mismatch`、`local_auth` 与三方版本健康检查建议；
+  - `bsk_inspect(action="screenshot")` 升级为异步生成器，新增 `full_page`、`scope` 与 `send_to_user=true`（直接通过 `event.image_result` 向聊天发图），关闭 `legacy_tools` 后 100% 全功能无盲区。
+- **高效多步批处理与增量同步**：
+  - `bsk_session` 新增 `open` 与 `sync`（支持 `compact` 默认增量 `@vom-diff 1`、`find` 关键词过滤、`start_line`/`line_count` 行窗与 `save_full` 安全落盘）；
+  - 新增静态核心工具 **`bsk_plan`**（`run` 批量 1–20 步 + `step` 单步同步，支持 `until_visible` 与 `expect` 前置断言，显著削减多步表单/搜索对话轮次）。
+- **无 JS 结构化采集与离线查阅**：
+  - `bsk_inspect` 新增 `read`（无 JS 安全采集 DOM 字段）、`extract`（`discover`/`table`/`list` 结构化表格/列表抽取）与 `view`（仅限插件观察目录的安全离线查阅）。
+- **弹窗死锁解套与 Intent WAL 核销**：
+  - `bsk_assist` 新增 `dialog_status` / `dialog_accept` / `dialog_dismiss` 与 `operation_await` / `operation_cancel`，彻底解开 `EXIT_DIALOG_PENDING=6` 卡死；
+  - 新增静态核心工具 **`bsk_ledger`**（`status` / `resolve`），人工或观察核实后安全解除 `uncertain` 写保护。
+- **交互、等待、Firefox BiDi 与选配扩展工具**：
+  - `bsk_interact` 新增 `drag`、`upload`（默认关闭 `enable_upload` + 严格 `allowed_upload_dirs` 目录白名单）、`download`（强制落盘安全下载沙箱 + 体积上限 `max_download_mb` 与自动清理），以及 `no_popup_tracking`、`trusted` 与 `expect` 断言；
+  - `bsk_page` 新增 `wait_for_element` 与 `wait_ms`；
+  - `bsk_session` 新增 `browser_enhance` / `browser_enhance_status` / `browser_restore_normal`（Firefox WebDriver BiDi 增强模式）；
+  - 新增 3 个默认关闭的静态选配扩展工具：`bsk_video`（`enable_video`）、`bsk_record`（`enable_record`）、`bsk_recipe`（`enable_recipe`）。
+- **协议、解析与 Windows 桌面运维增强**：
+  - `bsk/errors.py` 补全 `bsk 0.7.1` 全量 129 项 `RpcErrorReason` 精细中文指导；
+  - `bsk/pages.py` 原生兼容 VOM v2（`[state ...]`、`[field: "..."]`、`[ctx: ...]`）与 `@vom-diff 1` 增量文本补丁；
+  - `bsk/cooperation.py` 适配 0.7.1 非共享 Agent Window 标签页免 `--observation` 放宽规则；
+  - `bsk/runner.py` 透传 `BSK_SESSION_IDLE`，将 `idle_release_sec` 上限由 299 秒放宽至 3600 秒；
+  - 新增 `bsk/daemon.py`（版本一致性体检 + 可选 `manage_daemon` Windows 前台 daemon 托管，绝不误关外部已有服务）与 `bsk/sandbox.py`（纯 `Path.resolve().is_relative_to()` 路径沙箱）。
+
 ## [0.3.3] - 2026-12-12
 
 KV 前缀缓存稳定性补丁版：消除 `bsk_load_tools` 在多步工具循环中途改写 `req.func_tool` 导致的 LLM Prompt/KV 前缀缓存击穿，使 `bsk_debug` 采用启动期静态确定性注册并原生兼容 AstrBot `deferred_tool_search`。**没有破坏性变更，无需修改任何现有配置项。**
