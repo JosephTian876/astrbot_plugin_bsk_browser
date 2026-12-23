@@ -75,8 +75,27 @@ DEBUG_ONLY_PARAMS = (
 # ``bsk_debug`` 的 24 个 action 在这里**逐字写开**，不从
 # ``tools.DEBUG_ACTIONS`` 取：那样等于用实现验证实现，改名/漏项都测不出来。
 EXPECTED_ACTIONS = {
-    "bsk_session": ("start", "stop", "list"),
-    "bsk_page": ("navigate", "back", "forward", "reload", "wait"),
+    "bsk_session": (
+        "start",
+        "stop",
+        "list",
+        "open",
+        "sync",
+        "status",
+        "browsers",
+        "browser_enhance",
+        "browser_enhance_status",
+        "browser_restore_normal",
+    ),
+    "bsk_page": (
+        "navigate",
+        "back",
+        "forward",
+        "reload",
+        "wait",
+        "wait_for_element",
+        "wait_ms",
+    ),
     "bsk_inspect": (
         "observe",
         "snapshot",
@@ -84,9 +103,12 @@ EXPECTED_ACTIONS = {
         "screenshot",
         "console",
         "network",
+        "read",
+        "extract",
+        "view",
     ),
-    # ``bsk_load_tools`` 是第 8 个工具，也是唯一一个**不操作浏览器**的：
-    # 它的 action 不是"要做什么"，而是"要按需加载哪一组能力"。
+    "bsk_plan": ("run", "step"),
+    "bsk_ledger": ("status", "resolve"),
     "bsk_load_tools": ("debug",),
     "bsk_debug": (
         "performance",
@@ -124,9 +146,24 @@ EXPECTED_ACTIONS = {
         "fill",
         "select",
         "press",
+        "drag",
+        "upload",
+        "download",
     ),
     "bsk_tabs": ("list", "create", "select", "close", "borrow", "return"),
-    "bsk_assist": ("resize", "emulate", "request-help"),
+    "bsk_assist": (
+        "resize",
+        "emulate",
+        "request-help",
+        "dialog_status",
+        "dialog_accept",
+        "dialog_dismiss",
+        "operation_await",
+        "operation_cancel",
+    ),
+    "bsk_video": ("start", "status", "stop", "save", "list", "discard"),
+    "bsk_record": ("start", "stop"),
+    "bsk_recipe": ("list", "show", "draft", "run", "rm"),
 }
 
 

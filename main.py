@@ -130,12 +130,24 @@ NEW_TOOL_NAMES: tuple[str, ...] = (
     "bsk_session",
     "bsk_page",
     "bsk_inspect",
+    "bsk_plan",
+    "bsk_ledger",
     "bsk_debug",
     "bsk_load_tools",
     "bsk_interact",
     "bsk_tabs",
     "bsk_assist",
 )
+
+# 选配静态扩展工具：均在启动期静态注册（绝不轮中改写 req.func_tool，100% 保护 KV 缓存）；
+# 当对应配置开关为 false（默认）时在 initialize() 置 active=False，不占模型工具前缀。
+OPTIN_TOOL_CONFIG_MAP: dict[str, str] = {
+    "bsk_video": "enable_video",
+    "bsk_record": "enable_record",
+    "bsk_recipe": "enable_recipe",
+}
+
+OPTIN_TOOL_NAMES: tuple[str, ...] = tuple(OPTIN_TOOL_CONFIG_MAP)
 
 # ``bsk_debug`` 的历史懒加载分组清单。
 #
@@ -153,11 +165,16 @@ _ACTION_LABEL: dict[str, str] = {
     "bsk_session": "管理浏览器会话",
     "bsk_page": "页面导航",
     "bsk_inspect": "读取页面",
+    "bsk_plan": "批量执行浏览器操作",
+    "bsk_ledger": "核查操作台账",
     "bsk_debug": "调试与流量控制",
     "bsk_load_tools": "加载调试工具",
     "bsk_interact": "页面交互",
     "bsk_tabs": "管理标签页",
-    "bsk_assist": "窗口与设备设置",
+    "bsk_assist": "窗口、设备与弹窗辅助",
+    "bsk_video": "网页录屏",
+    "bsk_record": "录制操作轨迹",
+    "bsk_recipe": "运行工作流配方",
 }
 
 # JSON Schema 属性允许的 ``type`` 取值 —— 与 AstrBot 的
@@ -497,6 +514,14 @@ class BskBrowserPlugin(Star):
                 "你已登录的浏览器。请确认这是你想要的。"
             )
 
+        if self.settings.manage_daemon:
+            try:
+                started = await self.service.ensure_daemon()
+                if started:
+                    astrbot_logger.info("[bsk_browser] 已启动插件托管的前台 bsk daemon。")
+            except Exception as exc:  # noqa: BLE001 - 托管启动失败不阻断插件加载
+                astrbot_logger.warning("[bsk_browser] 启动前台托管 daemon 失败（已忽略）：%r", exc)
+
         if self.settings.idle_release_sec > 0:
             self._reap_task = asyncio.create_task(self._idle_reaper())
 
@@ -542,6 +567,10 @@ class BskBrowserPlugin(Star):
             self._deactivate_legacy_tools()
         elif not self.settings.legacy_fringe_tools:
             self._deactivate_legacy_tools(fringe_only=True)
+
+        # 选配静态扩展工具（bsk_video / bsk_record / bsk_recipe）仅在对应开关开启时激活；
+        # 均于启动期一次性静态决定，绝不在对话中途改写 req.func_tool（保护 KV 缓存）。
+        self._deactivate_disabled_optin_tools()
 
         # 自 v0.3.3 起，bsk_debug 始终在启动期保持静态注册（active=True），
         # 不再按 lazy_debug_tool 停用并在对话中途改写 req.func_tool，
@@ -662,6 +691,16 @@ class BskBrowserPlugin(Star):
             tool = llm_tools.get_func(name)
             if tool is not None:
                 tool.active = False
+
+    def _deactivate_disabled_optin_tools(self) -> None:
+        """停用未开启的选配静态扩展工具（bsk_video / bsk_record / bsk_recipe）。"""
+        from astrbot.core.provider.register import llm_tools
+
+        for tool_name, cfg_field in OPTIN_TOOL_CONFIG_MAP.items():
+            if not getattr(self.settings, cfg_field, False):
+                tool = llm_tools.get_func(tool_name)
+                if tool is not None:
+                    tool.active = False
 
     async def terminate(self) -> None:
         """插件卸载/停用时调用：关闭所有浏览器会话。
@@ -896,13 +935,16 @@ class BskBrowserPlugin(Star):
         # 注意先做一次**归一化**再判断 action：模型可能写 "List"、拼错大小写，
         # 也可能带上连字符写法，归一化后才是可以比较的形式。
         peek = tools_mod.normalize_args(raw)
-        self_serve = tool == "bsk_session" and peek.get("action") == "list"
+        self_serve = tool == "bsk_session" and peek.get("action") in (
+            "list",
+            "status",
+            "browsers",
+        )
         if not self_serve:
             denied = self._denied(event)
             if denied:
                 return self._fail(denied)
         elif not self.settings.enabled:
-            # list 放行的是 admin_only / 白名单，不是总开关。
             return self._fail("浏览器操作已在插件配置中停用。")
 
         # --- 第 2 步：参数校验 ---
@@ -966,6 +1008,10 @@ class BskBrowserPlugin(Star):
             return await self._run_page(key, action, args)
         if tool == "bsk_inspect":
             return await self._run_inspect(key, action, args)
+        if tool == "bsk_plan":
+            return await self._run_plan(key, action, args)
+        if tool == "bsk_ledger":
+            return await self._run_ledger(key, action, args)
         if tool == "bsk_debug":
             return await self._run_debug(key, args)
         if tool == "bsk_load_tools":
@@ -974,6 +1020,12 @@ class BskBrowserPlugin(Star):
             return await self._run_interact(key, action, args)
         if tool == "bsk_tabs":
             return await self._run_tabs(key, action, args)
+        if tool == "bsk_video":
+            return await self._run_video(key, action, args)
+        if tool == "bsk_record":
+            return await self._run_record(action, args)
+        if tool == "bsk_recipe":
+            return await self._run_recipe(key, action, args)
         return await self._run_assist(key, action, args)
 
     # --- bsk_session ---------------------------------------------------
@@ -1016,8 +1068,146 @@ class BskBrowserPlugin(Star):
                 )
             return "这条会话此前已经不在运行了，没有需要停止的东西。"
 
+        if action == "status":
+            info = await self.service.status(key)
+            return self._render_status(info)
+
+        if action == "browsers":
+            browsers = await self.service.browsers_info()
+            return self._render_browsers(browsers)
+
+        if action == "open":
+            res = await self.service.open_url(
+                key,
+                args["url"],
+                browser=args.get("browser", ""),
+                incognito=args.get("incognito", False),
+                width=args.get("width"),
+                height=args.get("height"),
+                wait_until=args.get("wait_until", "load"),
+                wait_for=args.get("wait_for", ""),
+                wait_not=args.get("wait_not", ""),
+                timeout_ms=args.get("timeout_ms"),
+                max_tokens=args.get("max_tokens"),
+                compact=args.get("compact", True),
+                find=args.get("find"),
+                start_line=args.get("start_line"),
+                line_count=args.get("line_count"),
+                save_full=args.get("save_full", ""),
+            )
+            return self._render_sync_payload("已打开并同步页面", res)
+
+        if action == "sync":
+            res = await self.service.sync_page(
+                key,
+                tab_id=args.get("tab_id"),
+                compact=args.get("compact", True),
+                find=args.get("find"),
+                start_line=args.get("start_line"),
+                line_count=args.get("line_count"),
+                save_full=args.get("save_full", ""),
+                wait_for=args.get("wait_for", ""),
+                wait_not=args.get("wait_not", ""),
+                timeout_ms=args.get("timeout_ms"),
+                max_tokens=args.get("max_tokens"),
+                policy=args.get("policy", ""),
+                match_text=args.get("match_text"),
+                context_lines=args.get("context_lines"),
+            )
+            return self._render_sync_payload("已同步页面", res)
+
+        if action in (
+            "browser_enhance",
+            "browser_enhance_status",
+            "browser_restore_normal",
+        ):
+            res = await self.service.browser_enhance(
+                action,
+                browser=args.get("browser", ""),
+                wait=args.get("wait", False),
+                timeout_sec=args.get("timeout_sec"),
+                capability=args.get("capability", ""),
+                reason=args.get("reason", ""),
+                session=args.get("session", ""),
+            )
+            return self._render_json_payload(f"浏览器增强模式（{action}）", res.get("data"))
+
         # list
         return self._render_sessions(self.service.list_sessions())
+
+    def _render_sync_payload(self, title: str, res: dict[str, Any]) -> str:
+        """渲染 open / sync / plan / step 返回的紧凑页面结果。"""
+        lines = [title]
+        if res.get("session_id"):
+            lines.append(f"会话：{res['session_id']}")
+        elif res.get("session"):
+            lines.append(f"会话：{res['session']}")
+        if res.get("url"):
+            lines.append(f"当前地址：{res['url']}")
+        if res.get("saved_path"):
+            lines.append(
+                f"已保存完整观察文件：{res['saved_path']}（可用 bsk_inspect(action=\"view\", file=...) 离线检索）"
+            )
+        obs = res.get("observation")
+        if res.get("unchanged") and (obs is None or not getattr(obs, "text", "")):
+            lines.append("页面内容较上次同步没有变化（unchanged），可继续沿用当前元素编号。")
+            return "\n".join(lines)
+        if obs is not None and getattr(obs, "text", ""):
+            lines.append("")
+            lines.append(self.service.render_page(obs))
+            return "\n".join(lines)
+        raw = res.get("raw")
+        if raw:
+            lines.append("")
+            lines.append(self._format_bounded_json(raw))
+        return "\n".join(lines)
+
+    @staticmethod
+    def _render_browsers(browsers: list[dict[str, Any]]) -> str:
+        if not browsers:
+            return (
+                "当前没有任何已连接的浏览器实例。\n"
+                "请确认浏览器已打开、bsk 扩展已启用并显示已连接，必要时用 bsk_session(action=\"status\") 诊断。"
+            )
+        lines = [f"已连接的浏览器实例（{len(browsers)} 个）："]
+        for b in browsers:
+            name = b.get("browser_name") or "未知浏览器"
+            label = b.get("label") or "未命名"
+            ext_ver = b.get("extension_version") or "?"
+            ext_proto = b.get("extension_protocol_version") or "?"
+            engine = b.get("engine") or ""
+            flags = []
+            if b.get("unresponsive"):
+                flags.append("无响应")
+            if b.get("version_skew"):
+                flags.append("版本不匹配")
+            extra = f" | engine={engine}" if engine else ""
+            suffix = f" [{', '.join(flags)}]" if flags else ""
+            lines.append(
+                f"  - id={b.get('instance_id')} | {name}（{label}）"
+                f" | 扩展 {ext_ver}（协议 {ext_proto}）{extra}{suffix}"
+            )
+        lines.append("多浏览器场景下，可把目标 id 填进配置「目标浏览器」或在本次调用传 browser 参数。")
+        return "\n".join(lines)
+
+    def _format_bounded_json(self, data: Any) -> str:
+        import json
+
+        if isinstance(data, str):
+            text = data
+        else:
+            try:
+                text = json.dumps(data, ensure_ascii=False, indent=2)
+            except (TypeError, ValueError):
+                text = repr(data)
+        limit = max(500, int(getattr(self.settings, "max_page_chars", 3000) or 3000))
+        if len(text) > limit:
+            return text[:limit] + f"\n……（内容共 {len(text)} 字符，已按上限 {limit} 字符截断）"
+        return text
+
+    def _render_json_payload(self, heading: str, data: Any) -> str:
+        body = self._format_bounded_json(data) if data is not None else "（无返回内容）"
+        return f"{heading}：\n{body}"
 
     @staticmethod
     def _render_sessions(info: dict) -> str:
@@ -1099,6 +1289,32 @@ class BskBrowserPlugin(Star):
             return self._render_nav(
                 "已强制刷新（绕过缓存）" if args.get("hard") else "已刷新", nav
             )
+
+        if action == "wait_for_element":
+            res = await self.service.wait_for_element(
+                key,
+                args["target"],
+                state=args.get("state", "visible"),
+                timeout_ms=args.get("timeout_ms"),
+                poll_ms=args.get("poll_ms"),
+                tab_id=args.get("tab_id"),
+            )
+            satisfied = res.get("satisfied")
+            status_text = (
+                "已满足目标状态"
+                if satisfied is True
+                else "在超时时间内未满足目标状态（这是等待结果，不是命令报错）"
+                if satisfied is False
+                else "等待已结束"
+            )
+            return (
+                f"元素等待结果（{args['target']} -> {res.get('state')}）：{status_text}。\n"
+                + self._format_bounded_json(res.get("data"))
+            )
+
+        if action == "wait_ms":
+            res = await self.service.wait_ms(args["duration_ms"])
+            return f"已在后台等待 {res.get('duration_ms')} 毫秒。"
 
         # wait
         nav = await self.service.wait_for(
@@ -1197,9 +1413,160 @@ class BskBrowserPlugin(Star):
         if action == "network":
             return await self._run_logs(key, "network", args, include_stack=False)
 
-        # 走不到这里：validate 只放行 TOOL_ACTIONS["bsk_inspect"] 的六个 action，
-        # 上面已经把六个全部分派完（debug 已拆成独立工具 bsk_debug）。
+        if action == "read":
+            res = await self.service.read_dom(
+                key,
+                selector=args.get("selector", ""),
+                ref=args.get("ref", ""),
+                fields=args.get("read_fields"),
+                max_nodes=args.get("max_nodes"),
+                max_bytes=args.get("max_bytes"),
+                timeout_ms=args.get("timeout_ms"),
+                full=args.get("full", False),
+                tab_id=args.get("tab_id"),
+            )
+            return self._render_json_payload("结构化读取结果（无 JS）", res.get("data"))
+
+        if action == "extract":
+            res = await self.service.extract_data(
+                key,
+                args["extract_action"],
+                selector=args.get("selector", ""),
+                target=args.get("target", ""),
+                ref=args.get("ref", ""),
+                item_selector=args.get("item_selector", ""),
+                fields=args.get("read_fields"),
+                max_rows=args.get("max_rows"),
+                max_columns=args.get("max_columns"),
+                max_bytes=args.get("max_bytes"),
+                timeout_ms=args.get("timeout_ms"),
+                output_format=args.get("output_format", ""),
+                full=args.get("full", False),
+                tab_id=args.get("tab_id"),
+            )
+            return self._render_json_payload(
+                f"结构化抽取结果（{args['extract_action']}，无 JS）", res.get("data")
+            )
+
+        if action == "view":
+            res = await self.service.view_observation(
+                args["file"],
+                start_line=args.get("start_line") or 1,
+                line_count=args.get("line_count") or 120,
+                find=args.get("find", ""),
+            )
+            return self._render_json_payload(
+                f"离线查阅观察文件（{Path(res['file']).name}）", res.get("data")
+            )
+
         raise AssertionError(f"bsk_inspect 未处理的 action：{action!r}")
+
+    # --- bsk_plan ------------------------------------------------------
+
+    async def _run_plan(self, key: str, action: str, args: dict) -> str:
+        """bsk_plan 的 run（多步原子批处理）与 step（单步同步）分支。"""
+        if action == "run":
+            res = await self.service.run_plan(
+                key,
+                steps=args["steps"],
+                tab_id=args.get("tab_id"),
+                until_visible=args.get("until_visible", ""),
+                wait_timeout_ms=args.get("wait_timeout_ms"),
+                max_tokens=args.get("max_tokens"),
+                compact=args.get("compact", True),
+                save_full=args.get("save_full", ""),
+                expect=args.get("expect"),
+                match_text=args.get("match_text"),
+                context_lines=args.get("context_lines"),
+            )
+            return self._render_sync_payload(
+                f"已执行批量计划（共 {res.get('steps_count', 0)} 步）并同步页面", res
+            )
+
+        res = await self.service.run_step(
+            key,
+            step_action=args["step_action"],
+            params=args["params"],
+            tab_id=args.get("tab_id"),
+            until_visible=args.get("until_visible", ""),
+            wait_timeout_ms=args.get("wait_timeout_ms"),
+            max_tokens=args.get("max_tokens"),
+            compact=args.get("compact", True),
+            save_full=args.get("save_full", ""),
+            expect=args.get("expect"),
+            policy=args.get("policy", ""),
+        )
+        return self._render_sync_payload(
+            f"已执行单步操作（{args['step_action']}）并同步页面", res
+        )
+
+    # --- bsk_ledger ----------------------------------------------------
+
+    async def _run_ledger(self, key: str, action: str, args: dict) -> str:
+        """bsk_ledger 的 status / resolve 分支。"""
+        res = await self.service.ledger(
+            key,
+            action,
+            tab_id=args.get("tab_id"),
+            operation_id=args.get("operation_id", ""),
+        )
+        if action == "resolve":
+            note = (
+                "已解除该会话的本地写操作保护，可继续执行浏览器操作。"
+                if res.get("cleared_uncertain")
+                else "台账核销命令已执行。"
+            )
+            return f"{note}\n{self._format_bounded_json(res.get('data'))}"
+        return self._render_json_payload("Intent WAL 台账状态", res.get("data"))
+
+    # --- bsk_video / bsk_record / bsk_recipe ---------------------------
+
+    async def _run_video(self, key: str, action: str, args: dict) -> str:
+        res = await self.service.video(
+            key,
+            action,
+            tab_id=args.get("tab_id"),
+            recording=args.get("recording", ""),
+            browser=args.get("browser", ""),
+            duration_sec=args.get("duration_sec"),
+            quality=args.get("quality", ""),
+            filename=args.get("filename", ""),
+            overwrite=args.get("overwrite", False),
+        )
+        extra = f"\n导出路径：{res['path']}" if res.get("path") else ""
+        return self._render_json_payload(f"网页录屏（{action}）", res.get("data")) + extra
+
+    async def _run_record(self, action: str, args: dict) -> str:
+        res = await self.service.record(
+            action,
+            browser=args.get("browser", ""),
+            tab_id=args.get("tab_id"),
+            url=args.get("url", ""),
+            purpose=args.get("purpose", ""),
+            max_page_tokens=args.get("max_page_tokens"),
+            redact_values=args.get("redact_values", False),
+            output_name=args.get("output_name", ""),
+        )
+        return (
+            self._render_json_payload(f"用户操作录制（{action}）", res.get("data"))
+            + f"\n输出目录：{res.get('output_dir', '')}"
+        )
+
+    async def _run_recipe(self, key: str, action: str, args: dict) -> str:
+        res = await self.service.recipe(
+            key,
+            action,
+            name=args.get("name", ""),
+            site=args.get("site", ""),
+            params=args.get("params"),
+            description=args.get("description", ""),
+            use_session=args.get("use_session", False),
+            keep_session=args.get("keep_session", False),
+            checked_run_id=args.get("checked_run_id", ""),
+            browser=args.get("browser", ""),
+            tab_id=args.get("tab_id"),
+        )
+        return self._render_json_payload(f"工作流配方（{action}）", res.get("data"))
 
     # --- bsk_debug -----------------------------------------------------
 
@@ -1427,20 +1794,12 @@ class BskBrowserPlugin(Star):
         return frozenset(supported)
 
     async def _run_screenshot(self, key: str, args: dict) -> str:
-        """``bsk_inspect(action="screenshot")``：截图并回一段文字描述。
-
-        ⚠️ 与旧工具 ``bsk_screenshot`` 的**唯一行为差异**，必须说清楚：
-        这里的 handler 返回 ``str``（schema 覆写后框架按普通函数调用它），
-        **不是** async generator，所以拿不到 ``yield event.image_result(...)``
-        那条路 —— 新工具不会把图片发给用户，只回一段描述文字。
-
-        这是本次改造里唯一的功能回退点，已在交付报告里如实列出。
-        要真的把图片发出去，目前只能用兼容保留的 ``bsk_screenshot``
-        （它还能整页截图，新工具也没有这个能力）。
-        """
+        """``bsk_inspect(action="screenshot")`` 的纯文本分支（``send_to_user=False``）。"""
         payload = await self.service.screenshot_ex(
             key,
             ref=args.get("ref", ""),
+            full_page=bool(args.get("full_page", False)),
+            scope=args.get("scope", ""),
             tab_id=args.get("tab_id"),
         )
         message = payload.for_llm
@@ -1448,9 +1807,8 @@ class BskBrowserPlugin(Star):
             message = f"{message}\n注意：{payload.warning}"
         return (
             f"{message}\n"
-            "（说明：新工具只返回这段文字描述，不会把图片作为消息发出去；"
-            f"截图文件在 {payload.path}。"
-            "需要把图片直接发给用户时，请改用 bsk_screenshot。）"
+            f"（截图已保存至 {payload.path}；本次未发送图片到聊天。"
+            '如需直接把图片发给用户，请在 bsk_inspect(action="screenshot") 中传入 send_to_user=true。）'
         )
 
     async def _run_logs(
@@ -1675,6 +2033,27 @@ class BskBrowserPlugin(Star):
                 "模拟只作用于会话当前的活动标签页；要恢复请用 off=true。"
             )
 
+        if action in ("dialog_status", "dialog_accept", "dialog_dismiss"):
+            sub = action[len("dialog_") :]
+            res = await self.service.dialog(
+                key,
+                sub,
+                dialog_id=args.get("dialog_id", ""),
+                text=args.get("text") if "text" in args else None,
+                tab_id=args.get("tab_id"),
+            )
+            return self._render_json_payload(f"原生弹窗（{action}）", res.get("data"))
+
+        if action in ("operation_await", "operation_cancel"):
+            sub = action[len("operation_") :]
+            res = await self.service.operation(
+                key,
+                sub,
+                operation_id=args["operation_id"],
+                wait_ms=args.get("wait_ms"),
+            )
+            return self._render_json_payload(f"挂起操作（{action}）", res.get("data"))
+
         # request-help
         result = await self.service.request_help(
             key,
@@ -1743,41 +2122,105 @@ class BskBrowserPlugin(Star):
 
     @filter.llm_tool("bsk_session")
     async def bsk_session(self, event: AstrMessageEvent, **kwargs):
-        """管理浏览器会话：启动、停止、列出。
+        """管理浏览器会话、一键打开/增量同步页面、诊断环境与 Firefox 增强模式。
 
-        action 取 start / stop / list：
-        - start：启动一个新的浏览器会话（可用 url 直接打开网页）
-        - stop：停止当前会话
-        - list：列出本插件创建的会话（谁都能用，便于自助排查）
-
-        首次使用浏览器功能前必须先 start 一个会话；后续操作会自动复用它。
+        action 取 start / stop / list / open / sync / status / browsers /
+        browser_enhance / browser_enhance_status / browser_restore_normal。
+        推荐优先用 open 一键打开并紧凑同步、sync 增量同步（支持 compact/find/start_line/save_full）；
+        查环境/版本漂移请用 status 或 browsers。
         """
         return await self._dispatch("bsk_session", event, kwargs)
 
     @filter.llm_tool("bsk_page")
     async def bsk_page(self, event: AstrMessageEvent, **kwargs):
-        """在浏览器里导航，并等待页面加载。
+        """在浏览器里导航，并等待页面加载或元素就绪。
 
-        action 取 navigate / back / forward / reload / wait：
+        action 取 navigate / back / forward / reload / wait / wait_for_element / wait_ms：
         - navigate 打开网址；back / forward 走历史；reload 刷新（hard 绕缓存）
-        - wait 只等页面自己加载完，**不做任何导航**（点了会跳转的链接之后用它）
-
-        页面变化后元素编号会失效，请重新 observe 再操作。
+        - wait 等页面生命周期；wait_for_element 等元素变为 visible/hidden/attached/detached；wait_ms 延时等待
         """
         return await self._dispatch("bsk_page", event, kwargs)
 
     @filter.llm_tool("bsk_inspect")
     async def bsk_inspect(self, event: AstrMessageEvent, **kwargs):
-        """读取页面状态：正文、快照、HTML、截图、控制台与网络日志。
+        """读取与抽取页面内容，或截屏并可选直接发图给用户。
 
-        action 取 observe / snapshot / html / screenshot / console / network。
-        读页面**优先用 observe**（最常用，给出正文与 @eN 元素编号）；
-        snapshot 是无游标的静态可达性树；html 取原始 HTML（有字节上限）；
-        screenshot 只回文字描述、**不会把图片发给用户**；console / network 支持
-        since 游标增量读。
+        action 取 observe / snapshot / html / screenshot / console / network / read / extract / view。
+        读页面优先 observe；无 JS 读字段/表格用 read / extract；离线检索已保存观察文件用 view；
+        screenshot 支持 full_page（整页长截图）与 send_to_user=true（直接发图到聊天）。
         要抓包、看接口返回、控制请求流量，请改用 bsk_debug。
         """
-        return await self._dispatch("bsk_inspect", event, kwargs)
+        peek = tools_mod.normalize_args(kwargs)
+        if peek.get("action") != "screenshot":
+            yield await self._dispatch("bsk_inspect", event, kwargs)
+            return
+
+        denied = self._denied(event)
+        if denied:
+            yield self._fail(denied)
+            return
+
+        try:
+            args = tools_mod.validate("bsk_inspect", peek)
+        except BskToolError as exc:
+            yield self._fail(str(exc))
+            return
+
+        key = str(args.get("session") or "").strip() or self._key(event)
+        try:
+            payload = await self.service.screenshot_ex(
+                key,
+                ref=args.get("ref", ""),
+                full_page=bool(args.get("full_page", False)),
+                scope=args.get("scope", ""),
+                tab_id=args.get("tab_id"),
+            )
+        except BskError as exc:
+            yield self._fail(f"读取页面失败：{exc.friendly}")
+            return
+        except Exception:  # noqa: BLE001
+            astrbot_logger.exception("[bsk_browser] bsk_inspect(screenshot) 未预期错误")
+            yield self._fail("截图时出现未预期的错误，请查看 AstrBot 日志。")
+            return
+
+        message = payload.for_llm
+        if payload.warning:
+            message = f"{message}\n注意：{payload.warning}"
+
+        if args.get("send_to_user"):
+            try:
+                yield event.image_result(payload.path)
+            except Exception as exc:  # noqa: BLE001
+                astrbot_logger.warning("[bsk_browser] bsk_inspect 发送截图失败：%r", exc)
+                message = f"{message}\n（图片发送失败了，截图文件在：{payload.path}）"
+            yield message
+            return
+
+        yield (
+            f"{message}\n"
+            f"（截图文件在 {payload.path}；本次未发送图片到聊天，"
+            '如需直接发图给用户请传 send_to_user=true。）'
+        )
+
+    @filter.llm_tool("bsk_plan")
+    async def bsk_plan(self, event: AstrMessageEvent, **kwargs):
+        """多步原子批处理与单步同步执行（显著减少对话轮次）。
+
+        action 取 run（默认，按序执行 1–20 步操作、遇错即停并返回同步状态）或 step（单步执行并同步）。
+        支持 until_visible 等待元素出现与 expect 前置断言。
+        """
+        raw = dict(kwargs)
+        if not str(raw.get("action") or "").strip():
+            raw["action"] = "step" if raw.get("step_action") or raw.get("stepAction") else "run"
+        return await self._dispatch("bsk_plan", event, raw)
+
+    @filter.llm_tool("bsk_ledger")
+    async def bsk_ledger(self, event: AstrMessageEvent, **kwargs):
+        """查看或核销 Intent WAL 中挂起的 UNKNOWN 操作台账。
+
+        action 取 status（查看未知操作）或 resolve（确认业务状态后解除写操作阻塞）。
+        """
+        return await self._dispatch("bsk_ledger", event, kwargs)
 
     @filter.llm_tool("bsk_debug")
     async def bsk_debug(self, event: AstrMessageEvent, **kwargs):
@@ -1811,13 +2254,11 @@ class BskBrowserPlugin(Star):
 
     @filter.llm_tool("bsk_interact")
     async def bsk_interact(self, event: AstrMessageEvent, **kwargs):
-        """与页面交互：点击、输入、按键、滚动等。
+        """与页面交互：点击、输入、按键、滚动、拖拽、上传与下载。
 
         action 取 click / hover / wheel / scroll-to / focus / blur / fill /
-        select / press。target 支持快照引用（如 @e3）或 CSS 选择器；
-        fill 还要 value，select 还要 values，press 必填 key。
-        scroll-to 带连字符（不是 scroll_to）。
-        操作后请 observe 一次确认结果。
+        select / press / drag / upload / download。
+        支持 no_popup_tracking、trusted（Firefox 增强）与 expect 前置断言。
         """
         return await self._dispatch("bsk_interact", event, kwargs)
 
@@ -1827,22 +2268,42 @@ class BskBrowserPlugin(Star):
 
         action 取 list / create / select / close / borrow / return。
         select / close / borrow / return 必填 tab_id，取自 list 或 create。
-        ⚠️ borrow 会把**用户自己**的标签页移进 Agent Window（会动到用户正在看的
-        窗口），用完请尽快 return；会话停止时会自动归还。
+        borrow 会把用户自己的标签页移进 Agent Window，用完请尽快 return；会话停止时会自动归还。
         """
         return await self._dispatch("bsk_tabs", event, kwargs)
 
     @filter.llm_tool("bsk_assist")
     async def bsk_assist(self, event: AstrMessageEvent, **kwargs):
-        """调整窗口与设备模拟，或请真人帮忙完成页内步骤。
+        """调整窗口与设备模拟、求助真人，或处理原生 JS 弹窗与挂起操作。
 
-        action 取 resize / emulate / request-help。
-        resize 必填 width 与 height（各 100..7680）；emulate 用 device 或
-        width+height(+mobile)，或单独用 off 清除；request-help 必填 prompt，
-        会显示提示浮层等用户操作。outcome 里**只有 continued 与 completed**
-        表示用户已完成，其余取值都不是。
+        action 取 resize / emulate / request-help / dialog_status / dialog_accept /
+        dialog_dismiss / operation_await / operation_cancel。
         """
         return await self._dispatch("bsk_assist", event, kwargs)
+
+    @filter.llm_tool("bsk_video")
+    async def bsk_video(self, event: AstrMessageEvent, **kwargs):
+        """录制任务标签页为 H.264 MP4 并导出到安全目录（需开启 enable_video）。
+
+        action 取 start / status / stop / save / list / discard。
+        """
+        return await self._dispatch("bsk_video", event, kwargs)
+
+    @filter.llm_tool("bsk_record")
+    async def bsk_record(self, event: AstrMessageEvent, **kwargs):
+        """录制用户浏览器操作为语义 Trace 文件（需开启 enable_record）。
+
+        action 取 start / stop。
+        """
+        return await self._dispatch("bsk_record", event, kwargs)
+
+    @filter.llm_tool("bsk_recipe")
+    async def bsk_recipe(self, event: AstrMessageEvent, **kwargs):
+        """管理并回放已审核的浏览器自动化工作流配方（需开启 enable_recipe）。
+
+        action 取 list / show / draft / run / rm。
+        """
+        return await self._dispatch("bsk_recipe", event, kwargs)
 
     # ------------------------------------------------------------------
     # 工具 1：打开网页
@@ -2098,7 +2559,9 @@ class BskBrowserPlugin(Star):
 
         resolved = info.get("bsk_resolved")
         if resolved:
-            lines.append(f"bsk 可执行文件：{resolved}")
+            cli_ver = info.get("cli_version")
+            ver_suffix = f"（{cli_ver}）" if cli_ver else ""
+            lines.append(f"bsk 可执行文件：{resolved}{ver_suffix}")
         else:
             lines.append("bsk 可执行文件：没找到")
             if info.get("error"):
@@ -2109,9 +2572,19 @@ class BskBrowserPlugin(Star):
         if isinstance(daemon, dict) and daemon.get("version"):
             uptime = daemon.get("uptime_secs")
             up = f"，已运行 {int(uptime)} 秒" if isinstance(uptime, (int, float)) else ""
-            lines.append(f"后台服务：版本 {daemon['version']}{up}")
+            proto = daemon.get("protocol_version")
+            proto_text = f"（协议 {proto}）" if proto else ""
+            sup_text = "，插件前台托管中" if info.get("daemon_supervised") else ""
+            lines.append(f"后台服务：版本 {daemon['version']}{proto_text}{up}{sup_text}")
         else:
             lines.append("后台服务：未运行（第一次使用浏览器功能时会自动启动）")
+
+        local_auth = info.get("local_auth")
+        if isinstance(local_auth, dict):
+            mode = local_auth.get("mode") or "unknown"
+            paired = local_auth.get("paired_devices")
+            paired_text = f"，已配对设备 {paired} 台" if isinstance(paired, int) else ""
+            lines.append(f"本地连接鉴权：mode={mode}{paired_text}")
 
         browsers = info.get("browsers")
         if isinstance(browsers, list) and browsers:
@@ -2119,18 +2592,39 @@ class BskBrowserPlugin(Star):
             for b in browsers:
                 name = b.get("name") or "未知浏览器"
                 label = b.get("label") or "（未命名）"
+                ext_ver = b.get("extension_version")
+                ext_proto = b.get("extension_protocol_version")
+                ext_text = f" / 扩展 {ext_ver}" if ext_ver else ""
+                if ext_proto:
+                    ext_text += f"（协议 {ext_proto}）"
                 flags = []
                 if b.get("unresponsive"):
                     flags.append("无响应")
                 if b.get("version_skew"):
                     flags.append("版本不匹配")
                 suffix = f" [{', '.join(flags)}]" if flags else ""
-                lines.append(f"  - {name} / {label} / id={b.get('instance_id')}{suffix}")
+                lines.append(
+                    f"  - {name} / {label} / id={b.get('instance_id')}{ext_text}{suffix}"
+                )
         else:
             lines.append(
                 "已连接的浏览器：没有\n"
                 "  请确认浏览器已打开、bsk 扩展已安装并显示「已连接」。"
             )
+
+        skew_list = info.get("version_skew_browsers")
+        if isinstance(skew_list, list) and skew_list:
+            lines.append(f"版本漂移告警：{len(skew_list)} 个浏览器扩展与后台服务协议版本不一致！")
+
+        mismatch = info.get("last_protocol_mismatch")
+        if isinstance(mismatch, dict) and mismatch:
+            lines.append(f"最近协议握手拒绝：{mismatch}")
+
+        health_warnings = info.get("health_warnings")
+        if isinstance(health_warnings, list) and health_warnings:
+            lines.append("健康检查建议：")
+            for item in health_warnings:
+                lines.append(f"  - {item}")
 
         sessions = info.get("sessions")
         if isinstance(sessions, dict):

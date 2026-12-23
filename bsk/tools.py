@@ -42,6 +42,15 @@ __all__ = [
     "DEBUG_PART_VALUES",
     "DEBUG_STATE_VALUES",
     "DEBUG_KIND_VALUES",
+    "DRAG_MODE_VALUES",
+    "EXTRACT_ACTION_VALUES",
+    "EXTRACT_FORMAT_VALUES",
+    "PLAN_STEP_ACTIONS",
+    "SCREENSHOT_SCOPE_VALUES",
+    "SYNC_POLICY_VALUES",
+    "UPLOAD_MODE_VALUES",
+    "VIDEO_QUALITY_VALUES",
+    "WAIT_ELEMENT_STATES",
     "REQUEST_HELP_OUTCOMES",
     "ID_REQUIRED_DEBUG_ACTIONS",
     "CONTROLLED_ONLY_DEBUG_ACTIONS",
@@ -117,8 +126,27 @@ LOAD_TOOL_GROUPS: tuple[str, ...] = ("debug",)
 """
 
 TOOL_ACTIONS: dict[str, tuple[str, ...]] = {
-    "bsk_session": ("start", "stop", "list"),
-    "bsk_page": ("navigate", "back", "forward", "reload", "wait"),
+    "bsk_session": (
+        "start",
+        "stop",
+        "list",
+        "open",
+        "sync",
+        "status",
+        "browsers",
+        "browser_enhance",
+        "browser_enhance_status",
+        "browser_restore_normal",
+    ),
+    "bsk_page": (
+        "navigate",
+        "back",
+        "forward",
+        "reload",
+        "wait",
+        "wait_for_element",
+        "wait_ms",
+    ),
     "bsk_inspect": (
         "observe",
         "snapshot",
@@ -126,7 +154,12 @@ TOOL_ACTIONS: dict[str, tuple[str, ...]] = {
         "screenshot",
         "console",
         "network",
+        "read",
+        "extract",
+        "view",
     ),
+    "bsk_plan": ("run", "step"),
+    "bsk_ledger": ("status", "resolve"),
     "bsk_debug": DEBUG_ACTIONS,
     "bsk_load_tools": LOAD_TOOL_GROUPS,
     "bsk_interact": (
@@ -139,15 +172,51 @@ TOOL_ACTIONS: dict[str, tuple[str, ...]] = {
         "fill",
         "select",
         "press",
+        "drag",
+        "upload",
+        "download",
     ),
     "bsk_tabs": ("list", "create", "select", "close", "borrow", "return"),
-    "bsk_assist": ("resize", "emulate", "request-help"),
+    "bsk_assist": (
+        "resize",
+        "emulate",
+        "request-help",
+        "dialog_status",
+        "dialog_accept",
+        "dialog_dismiss",
+        "operation_await",
+        "operation_cancel",
+    ),
+    "bsk_video": ("start", "status", "stop", "save", "list", "discard"),
+    "bsk_record": ("start", "stop"),
+    "bsk_recipe": ("list", "show", "draft", "run", "rm"),
 }
 """工具名 → 该工具声明的 action 元组（唯一事实源）。
 
 ``TOOL_SCHEMAS`` 里 ``action`` 的 ``enum`` 与 :func:`validate` 的合法 action
 判断都从这里生成，避免两处枚举不一致。
 """
+
+SYNC_POLICY_VALUES: tuple[str, ...] = ("auto", "strict", "target")
+WAIT_ELEMENT_STATES: tuple[str, ...] = ("visible", "hidden", "attached", "detached")
+SCREENSHOT_SCOPE_VALUES: tuple[str, ...] = ("follow", "current")
+EXTRACT_ACTION_VALUES: tuple[str, ...] = ("discover", "table", "list")
+EXTRACT_FORMAT_VALUES: tuple[str, ...] = ("json", "csv")
+DRAG_MODE_VALUES: tuple[str, ...] = ("press-move-release", "click-move-click")
+UPLOAD_MODE_VALUES: tuple[str, ...] = ("input", "drop")
+VIDEO_QUALITY_VALUES: tuple[str, ...] = ("standard", "clear")
+PLAN_STEP_ACTIONS: tuple[str, ...] = (
+    "click",
+    "press",
+    "fill",
+    "hover",
+    "select",
+    "drag",
+    "scroll-to",
+    "wheel",
+    "navigate",
+    "wait-for-element",
+)
 
 DEVICE_PRESETS: tuple[str, ...] = (
     "iphone-14",
@@ -549,28 +618,73 @@ def _schema(tool: str, properties: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_EXPECT_PROP = _p(
+    "array",
+    '操作前断言列表（bsk 0.7.x target 策略），形如 [{"target":"@e1","field":"text","equals":"保存"}]。',
+    items={
+        "type": "object",
+        "properties": {
+            "target": {"type": "string", "description": "要核对的元素引用或选择器。"},
+            "field": {"type": "string", "description": "要核对的字段（如 text/value/checked/exists）。"},
+            "equals": {"type": "string", "description": "期望完全相等的值。"},
+            "contains": {"type": "string", "description": "期望包含的子串。"},
+        },
+    },
+)
+
 TOOL_SCHEMAS: dict[str, dict] = {
     "bsk_session": _schema(
         "bsk_session",
         {
-            "url": _p("string", "start：启动后直接打开的网址；给了就不能是空串。"),
-            "width": _p("number", "start：Agent Window 宽度（CSS 像素），必须与 height 同时给。"),
-            "height": _p("number", "start：Agent Window 高度（CSS 像素），必须与 width 同时给。"),
+            "url": _p("string", "start/open：要打开的网址（open 必填，start 可选）；给了就不能是空串。"),
+            "width": _p("number", "start/open：Agent Window 宽度（CSS 像素），必须与 height 同时给。"),
+            "height": _p("number", "start/open：Agent Window 高度（CSS 像素），必须与 width 同时给。"),
             "no_focus": _p(
                 "boolean",
-                "start：是否在后台打开（不抢焦点）。本插件始终在后台打开会话，"
-                "所以这一项目前没有效果；保留它只是为了与 BrowserSkill 的参数名对齐。",
+                "start：是否在后台打开（本插件始终后台打开，保留用于参数对齐）。",
             ),
+            "incognito": _p("boolean", "open：是否以无痕/隐私模式新建 Agent Window。"),
             "browser": _p(
                 "string",
-                "start：要连接的浏览器实例 ID 或唯一的名称。已知要连哪个浏览器时，"
-                "即使只连了一个也必须显式指定；不确定就先问用户，不要省略或换一个。",
+                "start/open/browser_*：目标浏览器实例 ID 或唯一名称。",
             ),
             "device": _DEVICE_PROP,
             "session": _p(
                 "string",
-                "stop：要停止的自有会话 ID。不传时对 current 会话动手。",
+                "stop/open/sync/browser_enhance：要操作的自有会话 ID；省略时使用 current 会话。",
             ),
+            "tab_id": _TAB_ID_PROP,
+            "wait_until": _WAIT_UNTIL_PROP,
+            "wait_for": _p("string", "open/sync：等待渲染后的页面包含该文本子串后再返回。"),
+            "wait_not": _p("string", "open/sync：等待渲染后的页面不再包含该文本子串后再返回。"),
+            "timeout_ms": _TIMEOUT_MS_PROP,
+            "max_tokens": _p("number", "open/sync：捕获页面的 token 预算（0 表示无上限）。"),
+            "compact": _p(
+                "boolean",
+                "open/sync：是否使用紧凑输出（默认 true，同页同步返回 @vom-diff 增量补丁省 token；设为 false 输出完整内容）。",
+            ),
+            "find": _p(
+                "array",
+                "open/sync：只返回包含这些关键词（不区分大小写）的页面行及其上下文，大幅压缩大页面。",
+                items={"type": "string"},
+            ),
+            "start_line": _p("number", "open/sync：从第几行开始读取页面窗口（1-based）。"),
+            "line_count": _p("number", "open/sync：配合 start_line 一次读取多少行（默认 100）。"),
+            "save_full": _p(
+                "string",
+                "open/sync：把未裁剪的完整观察结果保存到插件安全目录的文件名（随后可用 bsk_inspect view 离线查阅）。",
+            ),
+            "policy": _p("string", "sync：协作控制策略（auto/strict/target）。", enum=SYNC_POLICY_VALUES),
+            "match_text": _p(
+                "array",
+                "sync：围绕这些关键词保留上下文窗口，折叠窗口外的无状态编号按钮。",
+                items={"type": "string"},
+            ),
+            "context_lines": _p("number", "sync：配合 find/match_text 保留前后上下文行数（0..200）。"),
+            "wait": _p("boolean", "browser_enhance：是否阻塞等待用户确认、Firefox 重启并恢复标签页。"),
+            "timeout_sec": _p("number", "browser_enhance：配合 wait=true 时的最大等待秒数（1..180）。"),
+            "capability": _p("string", "browser_enhance：展示在 Firefox 授权弹窗里的能力名。"),
+            "reason": _p("string", "browser_enhance/browser_restore_normal：展示给用户或记入审计的原因说明。"),
         },
     ),
     "bsk_page": _schema(
@@ -582,6 +696,14 @@ TOOL_SCHEMAS: dict[str, dict] = {
             "wait_until": _WAIT_UNTIL_PROP,
             "timeout_ms": _TIMEOUT_MS_PROP,
             "hard": _p("boolean", "reload：true 表示绕过 HTTP 缓存强制刷新。"),
+            "target": _p("string", "wait_for_element 必填：要等待的元素引用（@e3）或 CSS 选择器。"),
+            "state": _p(
+                "string",
+                "wait_for_element：等待的元素状态，默认 visible。",
+                enum=WAIT_ELEMENT_STATES,
+            ),
+            "poll_ms": _p("number", "wait_for_element：轮询间隔毫秒数（16..2000，默认 100）。"),
+            "duration_ms": _p("number", "wait_ms 必填：在 daemon 侧休眠的毫秒数（1..60000）。"),
         },
     ),
     "bsk_inspect": _schema(
@@ -598,7 +720,7 @@ TOOL_SCHEMAS: dict[str, dict] = {
             "max_tokens": _p("number", "observe/snapshot：渲染结果的 token 软上限（约 4 字符/token）。"),
             "max_bytes": _p(
                 "number",
-                "html：返回的 HTML 字节上限，必须大于 0，默认 524288。",
+                "html/read/extract：返回内容的字节上限，必须大于 0。",
             ),
             "since": _p(
                 "number",
@@ -608,7 +730,112 @@ TOOL_SCHEMAS: dict[str, dict] = {
             "limit": _p("number", "console/network：最多返回多少条，必须大于 0。"),
             "max_text_chars": _p("number", "console/network：每条文本最多多少字符，必须大于 0。"),
             "include_stack": _p("boolean", "console：是否附带结构化调用栈。"),
-            "ref": _p("string", _HTML_REF_PROP["description"] + " screenshot 也用它裁剪截图。"),
+            "ref": _p("string", _HTML_REF_PROP["description"] + " screenshot/read/extract 也可用它定位元素。"),
+            "full_page": _p(
+                "boolean",
+                "screenshot：设为 true 滚动拼接整页长截图（不能与 ref 同时使用）；默认 false 只截可见区域。",
+            ),
+            "send_to_user": _p(
+                "boolean",
+                "screenshot：设为 true 直接把截图作为图片消息发送给用户（与 full_page 可组合）；默认 false 仅返回文字描述与路径。",
+            ),
+            "scope": _p(
+                "string",
+                "screenshot（配合 full_page=true）：follow 跟随滚动新增内容，current 只截当前文档高度。",
+                enum=SCREENSHOT_SCOPE_VALUES,
+            ),
+            "selector": _p("string", "read/extract：主文档中的 CSS 选择器。"),
+            "read_fields": _p(
+                "array",
+                'read/extract(list)：要采集的字段定义列表，如 [{"key":"title","read":"text","selector":"h3"}]。无需执行 JS。',
+                items={
+                    "type": "object",
+                    "properties": {
+                        "key": {"type": "string", "description": "输出字段名。"},
+                        "read": {"type": "string", "description": "读取方式：text / attribute / value / checked / exists。"},
+                        "selector": {"type": "string", "description": "可选相对子选择器。"},
+                        "attribute": {"type": "string", "description": "read=attribute 时的属性名。"},
+                    },
+                },
+            ),
+            "max_nodes": _p("number", "read：最多读取多少个匹配节点（正整数）。"),
+            "timeout_ms": _TIMEOUT_MS_PROP,
+            "full": _p("boolean", "read/extract：true 表示禁用紧凑截断并输出完整结构化结果。"),
+            "extract_action": _p(
+                "string",
+                "extract 必填：discover（发现表格/列表容器）、table（抽取表格）或 list（抽取列表）。",
+                enum=EXTRACT_ACTION_VALUES,
+            ),
+            "target": _p("string", "extract(table/list)：由 extract discover 返回的 target_id。"),
+            "item_selector": _p("string", "extract(list)：相对于列表容器的单项 CSS 选择器。"),
+            "max_rows": _p("number", "extract：最多抽取多少行（正整数）。"),
+            "max_columns": _p("number", "extract：最多抽取多少列（正整数）。"),
+            "output_format": _p(
+                "string",
+                "extract：输出格式（json 或 csv）。",
+                enum=EXTRACT_FORMAT_VALUES,
+            ),
+            "file": _p("string", "view 必填：由 sync/open/plan 的 save_full 保存的观察文件名（仅限插件观察目录）。"),
+            "start_line": _p("number", "view：起始行号（1-based，默认 1）。"),
+            "line_count": _p("number", "view：最多展示多少行（默认 120）。"),
+            "find": _p("string", "view：按字面关键词搜索并列出所有匹配行号。"),
+        },
+    ),
+    "bsk_plan": _schema(
+        "bsk_plan",
+        {
+            "session": _SESSION_PROP,
+            "tab_id": _TAB_ID_PROP,
+            "steps": _p(
+                "array",
+                'run 必填：1–20 个已决策动作步骤，按序执行、遇错即停并返回同步后页面。每项形如 {"action":"fill","ref":"@e1","value":"关键字"} 或 {"action":"click","ref":"@e2"}，可选带单步 expect。',
+                items={
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "description": "步骤动作（click/fill/select/hover/press/drag/scroll-to/wheel/navigate/wait-for-element）。"},
+                        "ref": {"type": "string", "description": "目标元素引用（如 @e1）。"},
+                        "selector": {"type": "string", "description": "目标 CSS 选择器。"},
+                        "target": {"type": "string", "description": "目标元素引用或选择器简写。"},
+                        "value": {"type": "string", "description": "fill 文本值。"},
+                        "values": {"type": "array", "description": "select 选项值列表。", "items": {"type": "string"}},
+                        "key": {"type": "string", "description": "press 按键名。"},
+                        "url": {"type": "string", "description": "navigate 目标地址。"},
+                    },
+                },
+            ),
+            "step_action": _p(
+                "string",
+                "step 必填：单个动作类型。",
+                enum=PLAN_STEP_ACTIONS,
+            ),
+            "params": _p(
+                "object",
+                "step 必填：动作参数 JSON 对象（含 ref/selector/value/key 等协议字段）。",
+            ),
+            "until_visible": _p(
+                "string",
+                "可选：全部步骤完成后等待该 CSS 选择器变为可见（支持主文档与同源 iframe）。",
+            ),
+            "wait_timeout_ms": _p("number", "配合 until_visible 的就绪等待上限（1..25000 毫秒，默认 5000）。"),
+            "max_tokens": _p("number", "执行后同步页面的 token 预算（0 表示无上限）。"),
+            "compact": _p("boolean", "是否紧凑输出（默认 true，返回增量 diff 省 token）。"),
+            "save_full": _p("string", "可选：将完整结果保存到插件安全观察目录的文件名。"),
+            "expect": _EXPECT_PROP,
+            "policy": _p("string", "step 可选：执行后同步策略（auto/strict/target）。", enum=SYNC_POLICY_VALUES),
+            "match_text": _p(
+                "array",
+                "run 可选：保留匹配关键词附近上下文，折叠窗口外无状态编号按钮。",
+                items={"type": "string"},
+            ),
+            "context_lines": _p("number", "run 可选：match_text 保留的上下文行数（0..200，默认 12）。"),
+        },
+    ),
+    "bsk_ledger": _schema(
+        "bsk_ledger",
+        {
+            "session": _SESSION_PROP,
+            "tab_id": _TAB_ID_PROP,
+            "operation_id": _p("string", "resolve 可选：仅核销指定的单个挂起 operation_id。"),
         },
     ),
     "bsk_debug": _schema(
@@ -616,12 +843,6 @@ TOOL_SCHEMAS: dict[str, dict] = {
         {
             "session": _SESSION_PROP,
             "tab_id": _TAB_ID_PROP,
-            # since / limit 是**跨工具共用**的：bsk_inspect 的 console/network 与
-            # bsk_debug 的 console/pages 都靠它俩增量翻页（service.py 的
-            # DEBUG_VALUE_FLAGS 里有它们，_validate_debug 也按 _DEBUG_RANGES 校验）。
-            # 所以它们**不能**只挂在 bsk_inspect 上 —— 那会让 debug 的
-            # console/pages 失去游标能力，且 _validate_debug 里「since 禁用于
-            # performance/aggregate/duplicates」那条规则永远无法触发。
             "since": _p(
                 "number",
                 "console/pages：增量游标，按 ID 去重，>=0。"
@@ -632,10 +853,6 @@ TOOL_SCHEMAS: dict[str, dict] = {
         },
     ),
     "bsk_load_tools": {
-        # 刻意**不**走 _schema()：那条路给 action 的说明是"要执行的操作"，
-        # 而这里的 action 是"要加载哪一组能力"，照抄会误导模型。
-        # 形状仍与其它工具一致（object + required=[action] + enum），
-        # 这样 test_required_is_only_action / enum 同源那几条断言照样成立。
         "type": "object",
         "required": ["action"],
         "properties": {
@@ -653,7 +870,7 @@ TOOL_SCHEMAS: dict[str, dict] = {
             "session": _SESSION_PROP,
             "tab_id": _TAB_ID_PROP,
             "target": _TARGET_PROP,
-            "button": _p("string", "click：鼠标键，默认 left。", enum=CLICK_BUTTON_VALUES),
+            "button": _p("string", "click/drag：鼠标键，默认 left。", enum=CLICK_BUTTON_VALUES),
             "click_count": _p("number", "click：连击次数，双击就是 2；Canvas 只接受 1 或 2。"),
             "capture_id": _p(
                 "string",
@@ -668,7 +885,7 @@ TOOL_SCHEMAS: dict[str, dict] = {
             ),
             "modifiers": _p(
                 "array",
-                "hover/wheel/click：过程中按住的修饰键。",
+                "hover/wheel/click/press/drag：过程中按住的修饰键。",
                 items={"type": "string", "enum": list(MODIFIER_VALUES)},
             ),
             "settle_ms": _p("number", "hover：等待悬浮触发的内容稳定下来的毫秒数，必须大于 0，默认 200。"),
@@ -684,7 +901,35 @@ TOOL_SCHEMAS: dict[str, dict] = {
                 "string",
                 "press 必填：键名或组合键，例如 Enter、Escape、ArrowDown、Ctrl+A。",
             ),
-            "hold_ms": _p("number", "press：按下到松开之间保持的毫秒数。"),
+            "hold_ms": _p("number", "press/drag：按下到松开之间保持的毫秒数。"),
+            "to": _p("string", "drag：目标放置元素的快照引用或 CSS 选择器（与 dx/dy 互斥）。"),
+            "dx": _p("number", "drag：相对水平拖拽偏移像素（与 to 互斥）。"),
+            "dy": _p("number", "drag：相对垂直拖拽偏移像素（与 to 互斥）。"),
+            "mode": _p(
+                "string",
+                "drag：手势模式（press-move-release / click-move-click）；upload：投递模式（input / drop）。",
+            ),
+            "from_offset_x": _p("number", "drag：起点水平偏移（CSS 像素）。"),
+            "from_offset_y": _p("number", "drag：起点垂直偏移（CSS 像素）。"),
+            "to_offset_x": _p("number", "drag：终点水平偏移（CSS 像素）。"),
+            "to_offset_y": _p("number", "drag：终点垂直偏移（CSS 像素）。"),
+            "duration_ms": _p("number", "drag：拖拽持续毫秒数（默认 500）。"),
+            "files": _p(
+                "array",
+                "upload 必填：待上传的本地文件路径列表（严格受插件上传目录白名单限制，默认关闭）。",
+                items={"type": "string"},
+            ),
+            "filename": _p("string", "download 可选：保存到安全下载目录的目标文件名（不含目录路径）。"),
+            "overwrite": _p("boolean", "download 可选：目标文件名已存在时是否允许覆盖。"),
+            "no_popup_tracking": _p(
+                "boolean",
+                "click/press：跳过新弹窗/新标签页追踪等待（点击纯页内按钮更快）。",
+            ),
+            "trusted": _p(
+                "boolean",
+                "click/press/drag：在 Firefox 增强模式下派发浏览器级可信输入（Chromium 上自动忽略）。",
+            ),
+            "expect": _EXPECT_PROP,
         },
     ),
     "bsk_tabs": _schema(
@@ -735,36 +980,90 @@ TOOL_SCHEMAS: dict[str, dict] = {
             ),
             "timeout_ms": _p("number", "request-help：最多等用户多久（毫秒），默认 300000。"),
             "completion_criteria": _COMPLETION_CRITERIA_SCHEMA,
+            "dialog_id": _p(
+                "string",
+                "dialog_accept / dialog_dismiss 必填：挂起的原生对话框 ID（来自 dialog_status）。",
+            ),
+            "text": _p("string", "dialog_accept 可选：为 prompt 对话框提供的输入文本（允许空字符串）。"),
+            "operation_id": _p(
+                "string",
+                "operation_await / operation_cancel 必填：被原生对话框挂起的原操作 ID。",
+            ),
+            "wait_ms": _p("number", "operation_await 可选：等待原操作结果返回的毫秒数（默认 10000）。"),
+        },
+    ),
+    "bsk_video": _schema(
+        "bsk_video",
+        {
+            "session": _SESSION_PROP,
+            "tab_id": _TAB_ID_PROP,
+            "recording": _p("string", "status/stop/save/discard 可选：录屏 ID（仅 1 条时可省略）。"),
+            "browser": _p("string", "status/stop/save/list/discard 可选：浏览器实例 ID。"),
+            "duration_sec": _p("number", "start 可选：最大录制秒数（默认 60）。"),
+            "quality": _p("string", "start 可选：画质（standard/clear）。", enum=VIDEO_QUALITY_VALUES),
+            "filename": _p("string", "save 必填、stop 可选：导出到安全录屏目录的 MP4 文件名。"),
+            "overwrite": _p("boolean", "stop/save 可选：是否覆盖同名文件。"),
+        },
+    ),
+    "bsk_record": _schema(
+        "bsk_record",
+        {
+            "browser": _p("string", "start 可选：目标浏览器实例 ID。"),
+            "tab_id": _TAB_ID_PROP,
+            "url": _p("string", "start 可选：录制前先打开的 http(s) 网址。"),
+            "purpose": _p("string", "start 可选：记录在 trace 中的任务目的描述。"),
+            "max_page_tokens": _p("number", "start 可选：每页观察的最大 token 数（默认 3000）。"),
+            "redact_values": _p("boolean", "start 可选：是否对所有表单输入值脱敏。"),
+            "output_name": _p("string", "start/stop 可选：保存到插件安全 traces 下的目录名。"),
+        },
+    ),
+    "bsk_recipe": _schema(
+        "bsk_recipe",
+        {
+            "session": _SESSION_PROP,
+            "tab_id": _TAB_ID_PROP,
+            "name": _p("string", "show/draft/run/rm 必填：配方名称。"),
+            "site": _p("string", "list 可选：按站点 origin 过滤（如 https://erp.example.com）。"),
+            "params": _p("object", "run 可选：传给配方的键值对参数对象。"),
+            "description": _p("string", "draft 可选：配方用途描述。"),
+            "use_session": _p("boolean", "run 可选：是否在当前已有会话的标签页上运行（默认新建临时会话）。"),
+            "keep_session": _p("boolean", "run 可选：新建会话运行完成后是否保留窗口不关闭。"),
+            "checked_run_id": _p("string", "run 可选：人工核实不确定运行结果后的 run_id，用于解除阻塞。"),
+            "browser": _p("string", "run 可选：新建会话时指定的浏览器实例 ID。"),
         },
     ),
 }
-"""工具名 → 完整 JSON Schema（键与 :data:`TOOL_ACTIONS` 一致，恰好 8 个）。
-
-每个 schema 都是 ``{"type": "object", "required": ["action"], "properties": {...}}``，
-properties 是该工具**全部 action 参数的并集**。
-``required`` 只声明 ``action`` —— per-action 的必填在 AstrBot 侧表达不了，
-只能靠 :func:`validate` 运行时报错。
-"""
+"""工具名 → 完整 JSON Schema（键与 :data:`TOOL_ACTIONS` 一致，全部静态注册）。"""
 
 
 TOOL_DESCRIPTIONS: dict[str, str] = {
     "bsk_session": (
-        "管理本插件自己的浏览器会话。action 取 start / stop / list："
-        "start 打开一个 Agent Window（url、device、width+height、no_focus 可选）；"
-        "stop 关闭自有会话；list 列出本插件创建的会话。"
-        "要用浏览器前必须先 start；之后的工具会复用 current 会话。"
+        "管理浏览器会话、一键打开/增量同步页面、诊断环境状态及管理 Firefox BiDi 增强模式。"
+        "action 取 start / stop / list / open / sync / status / browsers / "
+        "browser_enhance / browser_enhance_status / browser_restore_normal。"
+        "推荐使用 open（一键建会+打开+紧凑同步）与 sync（支持 compact 增量 diff、find 过滤、"
+        "start_line 窗口与 save_full 落盘）；查连接/版本漂移请用 status 或 browsers。"
     ),
     "bsk_page": (
-        "在 Agent Window 的当前标签页上导航与等待。action 取 navigate / back / forward / "
-        "reload / wait。navigate 必填 url；reload 可加 hard 绕缓存；"
-        "wait 只等页面生命周期事件、不做任何导航（适合点了会跳转的链接之后用）。"
-        "页面明显变化后要重新 observe，再复用 ref。"
+        "在当前标签页上导航与等待。action 取 navigate / back / forward / reload / wait / "
+        "wait_for_element / wait_ms。navigate 必填 url；wait_for_element 等待指定元素变为 "
+        "visible/hidden/attached/detached；wait_ms 在后台等待指定毫秒。"
     ),
     "bsk_inspect": (
-        "读取页面状态。action 取 observe / snapshot / html / screenshot / console / "
-        "network。优先 observe，其次 snapshot，再考虑有上限的 html；要看视觉效果用 "
-        "screenshot。console/network 支持 since/limit/max_text_chars 游标增量读。"
+        "读取与抽取页面内容，以及截图（支持全页截图与直接发图给用户）。"
+        "action 取 observe / snapshot / html / screenshot / console / network / read / extract / view。"
+        "读页面优先 observe 或 bsk_session(sync)；无 JS 精准读字段/表格优先 read / extract；"
+        "screenshot 支持 full_page 与 send_to_user=true 直接发图到聊天；view 离线检索已保存观察文件。"
         "需要抓包、网络规则、重放等调试能力时改用 bsk_debug。"
+    ),
+    "bsk_plan": (
+        "多步原子批处理与单步同步执行（大幅减少对话轮次）。"
+        "action 取 run（默认，按序执行 1–20 个步骤、遇错即停并返回同步后状态，支持 until_visible 与 expect）"
+        "或 step（执行单步动作并自动等待就绪与同步）。填表/搜索/连续点击等场景强烈优先用本工具。"
+    ),
+    "bsk_ledger": (
+        "检查或核销 Intent WAL 中处于 UNKNOWN 状态的操作台账。"
+        "action 取 status（查看挂起的未知操作）或 resolve（在人工/观察确认业务状态后解除写操作保护）。"
     ),
     "bsk_debug": (
         "调试与网络流量控制：抓包、分析、导出证据，以及显式控制请求。"
@@ -786,10 +1085,9 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     ),
     "bsk_interact": (
         "与当前标签页交互。action 取 click / hover / wheel / scroll-to / focus / blur / fill / "
-        "select / press。target 是快照引用（如 @e3）或 CSS 选择器；click/hover/scroll-to/"
-        "focus/blur/fill/select 必填 target，fill 还要 value，select 还要 values，"
-        "press 必填 key 并可先用 target 聚焦。wheel 要求 delta_x 或 delta_y 至少一个非零。"
-        "操作后要 observe 一次确认结果。"
+        "select / press / drag / upload / download。"
+        "支持 no_popup_tracking（跳过弹窗追踪）、trusted（Firefox 增强可信输入）与 expect 前置断言。"
+        "upload 受严格白名单目录限制且默认关闭；download 自动落盘到插件安全下载目录。"
     ),
     "bsk_tabs": (
         "管理当前会话可见的标签页。action 取 list / create / select / close / borrow / return。"
@@ -797,11 +1095,23 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "borrow 会把用户自己的标签页移进 Agent Window，用完请尽快 return。"
     ),
     "bsk_assist": (
-        "显示设置与求助真人。action 取 resize / emulate / request-help。"
-        "resize 必填 width 与 height（各 100..7680）；emulate 用 device 或 width+height(+mobile)，"
-        "或单独用 off 清除；request-help 必填 prompt，可以等用户完成页内步骤。"
-        "outcome 里只有 continued 与 completed 表示用户已完成，"
-        "cancelled/timed_out/navigated/disabled 都不是。"
+        "显示设置、求助真人，以及处理阻塞页面的原生 JS 弹窗与挂起操作。"
+        "action 取 resize / emulate / request-help / dialog_status / dialog_accept / "
+        "dialog_dismiss / operation_await / operation_cancel。"
+        "遇到原生 alert/confirm/prompt/beforeunload 卡住时，先 dialog_status 再 accept/dismiss，"
+        "然后用 operation_await 取回原操作结果，切勿重复提交。"
+    ),
+    "bsk_video": (
+        "将任务标签页录制为 H.264 MP4 并导出到安全目录（需在插件配置开启 enable_video）。"
+        "action 取 start / status / stop / save / list / discard。"
+    ),
+    "bsk_record": (
+        "录制用户在浏览器里的操作为语义 Trace 文件（需在插件配置开启 enable_record）。"
+        "action 取 start / stop。"
+    ),
+    "bsk_recipe": (
+        "管理并回放已审核的浏览器自动化工作流配方，免去逐轮模型推理（需开启 enable_recipe）。"
+        "action 取 list / show / draft / run / rm。"
     ),
 }
 """工具名 → 给模型看的中文描述，键与 :data:`TOOL_SCHEMAS` 完全一致。"""
@@ -1150,6 +1460,26 @@ def _check_tab_id(ctx: _Ctx) -> int | None:
 # ---------------------------------------------------------------------------
 
 
+def _validate_expect(ctx: _Ctx) -> list[dict[str, Any]] | None:
+    """校验 ``--expect`` 前置断言数组（可选）。"""
+    raw = ctx.raw("expect")
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        ctx.fail(
+            f"{ctx.where()} 的 expect 必须是断言对象数组，"
+            '形如 [{"target":"@e1","field":"text","equals":"保存"}]。'
+        )
+    if not raw:
+        ctx.fail(f"{ctx.where()} 的 expect 不能是空数组；不需要断言请省略它。")
+    cleaned: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict) or not item:
+            ctx.fail(f"{ctx.where()} 的 expect 第 {idx + 1} 项必须是非空对象。")
+        cleaned.append(dict(item))
+    return cleaned
+
+
 def _validate_session(ctx: _Ctx) -> dict:
     action = ctx.action
 
@@ -1202,20 +1532,169 @@ def _validate_session(ctx: _Ctx) -> dict:
         ctx.check_known()
         return {"session": ctx.as_str("session")}
 
-    # list：不接受任何额外参数
-    for key in ("session", "url", "device", "width", "height", "no_focus",
-                "browser", "tab_id"):
-        if ctx.given(key):
+    if action in ("list", "status", "browsers"):
+        ctx.check_known()
+        ctx.check_consumed()
+        return {}
+
+    if action == "open":
+        ctx.require("url")
+        url = ctx.as_str("url")
+        _reject_blank(ctx, "url", "请给一个完整网址，例如 https://example.com。")
+        width_given = ctx.has("width")
+        height_given = ctx.has("height")
+        if width_given != height_given:
             ctx.fail(
-                f"{ctx.where()} 不接受参数 {key}：list 只读插件自己的注册表，"
-                "不访问浏览器，所以不需要任何参数。"
+                f"{ctx.where()} 的 width 与 height 必须同时给："
+                f"现在只给了 {'width' if width_given else 'height'}，请补上另一个。"
             )
+        width = ctx.as_int("width", positive=True) if width_given else None
+        height = ctx.as_int("height", positive=True) if height_given else None
+        wait_until = ctx.as_enum("wait_until", WAIT_UNTIL_VALUES, default="load")
+        timeout_ms = ctx.as_int("timeout_ms", positive=True)
+        max_tokens = ctx.as_int("max_tokens", non_negative=True)
+        compact = ctx.as_bool("compact") if ctx.given("compact") else True
+        find = ctx.as_str_list("find")
+        start_line = ctx.as_int("start_line", positive=True)
+        line_count = ctx.as_int("line_count", positive=True)
+        save_full = ctx.as_str("save_full")
+        _reject_blank(ctx, "save_full", "请提供保存文件名或省略 save_full。")
+        ctx.check_known()
+        out = {
+            "url": url,
+            "wait_until": wait_until,
+            "compact": compact,
+        }
+        if ctx.given("session"):
+            _reject_blank(ctx, "session", "要么提供有效 session，要么省略。")
+            out["session"] = ctx.as_str("session")
+        if ctx.given("browser"):
+            out["browser"] = ctx.as_str("browser")
+        if ctx.given("incognito"):
+            out["incognito"] = ctx.as_bool("incognito")
+        if width is not None and height is not None:
+            out["width"] = width
+            out["height"] = height
+        if ctx.given("wait_for"):
+            out["wait_for"] = ctx.as_str("wait_for")
+        if ctx.given("wait_not"):
+            out["wait_not"] = ctx.as_str("wait_not")
+        if timeout_ms is not None:
+            out["timeout_ms"] = timeout_ms
+        if max_tokens is not None:
+            out["max_tokens"] = max_tokens
+        if find is not None:
+            out["find"] = find
+        if start_line is not None:
+            out["start_line"] = start_line
+        if line_count is not None:
+            out["line_count"] = line_count
+        if save_full:
+            out["save_full"] = save_full
+        return out
+
+    if action == "sync":
+        tab_id = _check_tab_id(ctx)
+        compact = ctx.as_bool("compact") if ctx.given("compact") else True
+        find = ctx.as_str_list("find")
+        match_text = ctx.as_str_list("match_text")
+        start_line = ctx.as_int("start_line", positive=True)
+        line_count = ctx.as_int("line_count", positive=True)
+        context_lines = ctx.as_int("context_lines", minimum=0, maximum=200)
+        timeout_ms = ctx.as_int("timeout_ms", positive=True)
+        max_tokens = ctx.as_int("max_tokens", non_negative=True)
+        policy = ctx.as_enum("policy", SYNC_POLICY_VALUES) if ctx.given("policy") else ""
+        save_full = ctx.as_str("save_full")
+        _reject_blank(ctx, "save_full", "请提供保存文件名或省略 save_full。")
+        ctx.check_known()
+        out = {"compact": compact, "tab_id": tab_id}
+        if ctx.given("session"):
+            _reject_blank(ctx, "session", "要么提供有效 session，要么省略。")
+            out["session"] = ctx.as_str("session")
+        if find is not None:
+            out["find"] = find
+        if match_text is not None:
+            out["match_text"] = match_text
+        if start_line is not None:
+            out["start_line"] = start_line
+        if line_count is not None:
+            out["line_count"] = line_count
+        if context_lines is not None:
+            out["context_lines"] = context_lines
+        if save_full:
+            out["save_full"] = save_full
+        if ctx.given("wait_for"):
+            out["wait_for"] = ctx.as_str("wait_for")
+        if ctx.given("wait_not"):
+            out["wait_not"] = ctx.as_str("wait_not")
+        if timeout_ms is not None:
+            out["timeout_ms"] = timeout_ms
+        if max_tokens is not None:
+            out["max_tokens"] = max_tokens
+        if policy:
+            out["policy"] = policy
+        return out
+
+    if action == "browser_enhance":
+        timeout_sec = ctx.as_int("timeout_sec", minimum=1, maximum=180)
+        ctx.check_known()
+        out = {}
+        if ctx.given("browser"):
+            out["browser"] = ctx.as_str("browser")
+        if ctx.given("wait"):
+            out["wait"] = ctx.as_bool("wait")
+        if timeout_sec is not None:
+            out["timeout_sec"] = timeout_sec
+        if ctx.given("capability"):
+            out["capability"] = ctx.as_str("capability")
+        if ctx.given("reason"):
+            out["reason"] = ctx.as_str("reason")
+        if ctx.given("session"):
+            out["session"] = ctx.as_str("session")
+        return out
+
+    if action == "browser_enhance_status":
+        ctx.check_known()
+        out = {}
+        if ctx.given("browser"):
+            out["browser"] = ctx.as_str("browser")
+        return out
+
+    # browser_restore_normal
     ctx.check_known()
-    return {}
+    out = {}
+    if ctx.given("browser"):
+        out["browser"] = ctx.as_str("browser")
+    if ctx.given("reason"):
+        out["reason"] = ctx.as_str("reason")
+    return out
 
 
 def _validate_page(ctx: _Ctx) -> dict:
     action = ctx.action
+
+    if action == "wait_ms":
+        ctx.require("duration_ms")
+        duration_ms = ctx.as_int("duration_ms", minimum=1, maximum=60000)
+        ctx.check_known()
+        return {"duration_ms": duration_ms}
+
+    if action == "wait_for_element":
+        ctx.require("target")
+        target = ctx.as_str("target")
+        _reject_blank(ctx, "target", "请给一个元素引用（如 @e3）或 CSS 选择器。")
+        state = ctx.as_enum("state", WAIT_ELEMENT_STATES, default="visible")
+        timeout_ms = ctx.as_int("timeout_ms", positive=True)
+        poll_ms = ctx.as_int("poll_ms", minimum=16, maximum=2000)
+        tab_id = _check_tab_id(ctx)
+        ctx.check_known()
+        out: dict[str, Any] = {"target": target, "state": state, "tab_id": tab_id}
+        if timeout_ms is not None:
+            out["timeout_ms"] = timeout_ms
+        if poll_ms is not None:
+            out["poll_ms"] = poll_ms
+        return out
+
     tab_id = _check_tab_id(ctx)
     wait_until = ctx.as_enum("wait_until", WAIT_UNTIL_VALUES, default="load")
     timeout_ms = ctx.as_int("timeout_ms", positive=True)
@@ -1325,9 +1804,133 @@ def _validate_inspect(ctx: _Ctx) -> dict:
             if ctx.given(key):
                 ctx.fail(f"{ctx.where()} 不接受 {key}：它不属于 screenshot。")
         ref = ctx.as_str("ref").strip()
-        _reject_blank(ctx, "ref", "要么给 @e3 这样的快照引用，要么整个省略它（截整页）。")
+        _reject_blank(ctx, "ref", "要么给 @e3 这样的快照引用，要么整个省略它（截整页或视口）。")
+        full_page = ctx.as_bool("full_page")
+        send_to_user = ctx.as_bool("send_to_user")
+        scope = ctx.as_enum("scope", SCREENSHOT_SCOPE_VALUES) if ctx.given("scope") else ""
+        if ref and full_page:
+            ctx.fail(
+                f"{ctx.where()} 的 ref 与 full_page 不能同时使用："
+                "ref 用于裁剪单个元素或 Canvas，full_page 用于整页长截图。"
+            )
+        if scope and not full_page:
+            ctx.fail(f"{ctx.where()} 的 scope 仅在 full_page=true 时可用。")
         ctx.check_known()
-        return {"ref": ref, "tab_id": tab_id}
+        out = {
+            "ref": ref,
+            "tab_id": tab_id,
+        }
+        if ctx.given("full_page"):
+            out["full_page"] = full_page
+        if ctx.given("send_to_user"):
+            out["send_to_user"] = send_to_user
+        if scope:
+            out["scope"] = scope
+        return out
+
+    if action == "read":
+        selector = ctx.as_str("selector").strip()
+        ref = ctx.as_str("ref").strip()
+        if not selector and not ref:
+            ctx.fail(
+                f"{ctx.where()} 必须提供 selector 或 ref 之一来定位要读取的 DOM 节点。"
+            )
+        if selector and ref:
+            ctx.fail(f"{ctx.where()} 的 selector 与 ref 互斥，请只传其中一个。")
+        raw_fields = ctx.raw("read_fields")
+        if raw_fields is not None:
+            if not isinstance(raw_fields, list) or not raw_fields or any(
+                not isinstance(item, dict) for item in raw_fields
+            ):
+                ctx.fail(
+                    f"{ctx.where()} 的 read_fields 必须是非空对象数组，"
+                    '形如 [{"key":"text","read":"text"}]。'
+                )
+        max_nodes = ctx.as_int("max_nodes", positive=True)
+        max_bytes = ctx.as_int("max_bytes", positive=True)
+        timeout_ms = ctx.as_int("timeout_ms", positive=True)
+        ctx.check_known()
+        out = {"tab_id": tab_id}
+        if selector:
+            out["selector"] = selector
+        if ref:
+            out["ref"] = ref
+        if raw_fields is not None:
+            out["read_fields"] = raw_fields
+        if max_nodes is not None:
+            out["max_nodes"] = max_nodes
+        if max_bytes is not None:
+            out["max_bytes"] = max_bytes
+        if timeout_ms is not None:
+            out["timeout_ms"] = timeout_ms
+        if ctx.given("full"):
+            out["full"] = ctx.as_bool("full")
+        return out
+
+    if action == "extract":
+        ctx.require("extract_action")
+        extract_action = ctx.as_enum("extract_action", EXTRACT_ACTION_VALUES)
+        selector = ctx.as_str("selector").strip()
+        target = ctx.as_str("target").strip()
+        ref = ctx.as_str("ref").strip()
+        item_selector = ctx.as_str("item_selector").strip()
+        raw_fields = ctx.raw("read_fields")
+        if raw_fields is not None:
+            if not isinstance(raw_fields, list) or not raw_fields or any(
+                not isinstance(item, dict) for item in raw_fields
+            ):
+                ctx.fail(f"{ctx.where()} 的 read_fields 必须是非空对象数组。")
+        max_rows = ctx.as_int("max_rows", positive=True)
+        max_columns = ctx.as_int("max_columns", positive=True)
+        max_bytes = ctx.as_int("max_bytes", positive=True)
+        timeout_ms = ctx.as_int("timeout_ms", positive=True)
+        output_format = (
+            ctx.as_enum("output_format", EXTRACT_FORMAT_VALUES)
+            if ctx.given("output_format")
+            else ""
+        )
+        ctx.check_known()
+        out = {"extract_action": extract_action, "tab_id": tab_id}
+        if selector:
+            out["selector"] = selector
+        if target:
+            out["target"] = target
+        if ref:
+            out["ref"] = ref
+        if item_selector:
+            out["item_selector"] = item_selector
+        if raw_fields is not None:
+            out["read_fields"] = raw_fields
+        if max_rows is not None:
+            out["max_rows"] = max_rows
+        if max_columns is not None:
+            out["max_columns"] = max_columns
+        if max_bytes is not None:
+            out["max_bytes"] = max_bytes
+        if timeout_ms is not None:
+            out["timeout_ms"] = timeout_ms
+        if output_format:
+            out["output_format"] = output_format
+        if ctx.given("full"):
+            out["full"] = ctx.as_bool("full")
+        return out
+
+    if action == "view":
+        ctx.require("file")
+        file_ref = ctx.as_str("file")
+        _reject_blank(ctx, "file", "请提供由 sync/open/plan 的 save_full 保存的观察文件名。")
+        start_line = ctx.as_int("start_line", positive=True)
+        line_count = ctx.as_int("line_count", positive=True)
+        find = ctx.as_str("find")
+        ctx.check_known()
+        out = {"file": file_ref}
+        if start_line is not None:
+            out["start_line"] = start_line
+        if line_count is not None:
+            out["line_count"] = line_count
+        if find:
+            out["find"] = find
+        return out
 
     if action == "console":
         # console 只吃 since/limit/max_text_chars/include_stack。下面这些键已经
@@ -1517,6 +2120,101 @@ def _validate_debug(ctx: _Ctx) -> dict:
     return out
 
 
+def _validate_plan(ctx: _Ctx) -> dict:
+    """``bsk_plan`` 的 run（多步批处理）与 step（单步同步）校验。"""
+    action = ctx.action
+    tab_id = _check_tab_id(ctx)
+    until_visible = ctx.as_str("until_visible")
+    wait_timeout_ms = ctx.as_int("wait_timeout_ms", minimum=1, maximum=25000)
+    max_tokens = ctx.as_int("max_tokens", non_negative=True)
+    compact = ctx.as_bool("compact") if ctx.given("compact") else True
+    save_full = ctx.as_str("save_full")
+    _reject_blank(ctx, "save_full", "请提供保存文件名或省略 save_full。")
+    expect = _validate_expect(ctx)
+
+    if action == "run":
+        raw_steps = ctx.raw("steps")
+        if not isinstance(raw_steps, list) or not (1 <= len(raw_steps) <= 20):
+            ctx.fail(
+                f"{ctx.where()} 的 steps 必须是包含 1 到 20 个步骤对象的数组，"
+                '例如 [{"action":"fill","ref":"@e1","value":"关键字"},{"action":"click","ref":"@e2"}]。'
+            )
+        cleaned_steps: list[dict[str, Any]] = []
+        for idx, step_item in enumerate(raw_steps):
+            if not isinstance(step_item, dict) or not str(step_item.get("action") or "").strip():
+                ctx.fail(
+                    f"{ctx.where()} 的 steps 第 {idx + 1} 项必须是包含 action 字段的对象。"
+                )
+            cleaned_steps.append(dict(step_item))
+        match_text = ctx.as_str_list("match_text")
+        context_lines = ctx.as_int("context_lines", minimum=0, maximum=200)
+        ctx.check_known()
+        out: dict[str, Any] = {
+            "steps": cleaned_steps,
+            "compact": compact,
+            "tab_id": tab_id,
+        }
+        if until_visible:
+            out["until_visible"] = until_visible
+        if wait_timeout_ms is not None:
+            out["wait_timeout_ms"] = wait_timeout_ms
+        if max_tokens is not None:
+            out["max_tokens"] = max_tokens
+        if save_full:
+            out["save_full"] = save_full
+        if expect is not None:
+            out["expect"] = expect
+        if match_text is not None:
+            out["match_text"] = match_text
+        if context_lines is not None:
+            out["context_lines"] = context_lines
+        return out
+
+    # step
+    ctx.require("step_action", "params")
+    step_action = ctx.as_enum("step_action", PLAN_STEP_ACTIONS)
+    params = ctx.raw("params")
+    if not isinstance(params, dict):
+        ctx.fail(f"{ctx.where()} 的 params 必须是 JSON 对象。")
+    policy = ctx.as_enum("policy", SYNC_POLICY_VALUES) if ctx.given("policy") else ""
+    ctx.check_known()
+    out = {
+        "step_action": step_action,
+        "params": dict(params),
+        "compact": compact,
+        "tab_id": tab_id,
+    }
+    if until_visible:
+        out["until_visible"] = until_visible
+    if wait_timeout_ms is not None:
+        out["wait_timeout_ms"] = wait_timeout_ms
+    if max_tokens is not None:
+        out["max_tokens"] = max_tokens
+    if save_full:
+        out["save_full"] = save_full
+    if expect is not None:
+        out["expect"] = expect
+    if policy:
+        out["policy"] = policy
+    return out
+
+
+def _validate_ledger(ctx: _Ctx) -> dict:
+    """``bsk_ledger`` 的 status / resolve 校验。"""
+    action = ctx.action
+    tab_id = _check_tab_id(ctx)
+    operation_id = ctx.as_str("operation_id")
+    if action == "status" and (ctx.given("tab_id") or ctx.given("operation_id")):
+        ctx.fail(f"{ctx.where()} 不接受 tab_id 或 operation_id：它们仅用于 action=resolve。")
+    ctx.check_known()
+    out: dict[str, Any] = {}
+    if tab_id is not None:
+        out["tab_id"] = tab_id
+    if operation_id:
+        out["operation_id"] = operation_id
+    return out
+
+
 def _validate_load_tools(ctx: _Ctx) -> dict:
     """``bsk_load_tools`` 的校验：只有 ``action``（=要加载的能力组）。
 
@@ -1547,6 +2245,7 @@ def _validate_interact(ctx: _Ctx) -> dict:
                 f"收到的是 {bad}；请去掉不支持的键名。"
             )
     timeout_ms = ctx.as_int("timeout_ms", positive=True)
+    expect = _validate_expect(ctx)
 
     if action == "click":
         ctx.require("target")
@@ -1574,9 +2273,6 @@ def _validate_interact(ctx: _Ctx) -> dict:
                     f"收到的是 {click_count}。"
                 )
         ctx.check_known()
-        # modifiers 为空时**不写进 out**：写空列表会让服务层的判空失效，
-        # 于是每条命令都多带一个 `--modifiers ''`。CLI 默认值虽是空串，
-        # 但显式传空串是否等价于"不指定"取决于扩展侧解析，不值得赌。
         out.update({"target": target, "button": button, "capture_id": capture_id})
         if modifiers:
             out["modifiers"] = modifiers
@@ -1585,6 +2281,12 @@ def _validate_interact(ctx: _Ctx) -> dict:
         if image_x is not None and image_y is not None:
             out["image_x"] = image_x
             out["image_y"] = image_y
+        if ctx.given("no_popup_tracking"):
+            out["no_popup_tracking"] = ctx.as_bool("no_popup_tracking")
+        if ctx.given("trusted"):
+            out["trusted"] = ctx.as_bool("trusted")
+        if expect is not None:
+            out["expect"] = expect
         if timeout_ms is not None:
             out["timeout_ms"] = timeout_ms
         return out
@@ -1601,6 +2303,8 @@ def _validate_interact(ctx: _Ctx) -> dict:
             out["modifiers"] = modifiers
         if settle_ms is not None:
             out["settle_ms"] = settle_ms
+        if expect is not None:
+            out["expect"] = expect
         if timeout_ms is not None:
             out["timeout_ms"] = timeout_ms
         return out
@@ -1669,6 +2373,8 @@ def _validate_interact(ctx: _Ctx) -> dict:
                 "tab_id": tab_id,
             }
         )
+        if expect is not None:
+            out["expect"] = expect
         if timeout_ms is not None:
             out["timeout_ms"] = timeout_ms
         return out
@@ -1688,6 +2394,99 @@ def _validate_interact(ctx: _Ctx) -> dict:
             ctx.fail(f"{ctx.where()} 的 values 里不能有空字符串项。")
         ctx.check_known()
         out.update({"target": target, "values": values})
+        if expect is not None:
+            out["expect"] = expect
+        if timeout_ms is not None:
+            out["timeout_ms"] = timeout_ms
+        return out
+
+    if action == "drag":
+        ctx.require("target")
+        target = ctx.as_str("target")
+        _reject_blank(ctx, "target", "请给起点元素的快照引用或 CSS 选择器。")
+        to = ctx.as_str("to").strip()
+        dx = ctx.as_float("dx")
+        dy = ctx.as_float("dy")
+        has_offset = dx is not None or dy is not None
+        if to and has_offset:
+            ctx.fail(f"{ctx.where()} 的 to 与 dx/dy 互斥，请二选一。")
+        if not to and not has_offset:
+            ctx.fail(f"{ctx.where()} 必须指定目标元素 to，或相对偏移 dx/dy。")
+        mode = ctx.as_enum("mode", DRAG_MODE_VALUES) if ctx.given("mode") else ""
+        button = ctx.as_enum("button", CLICK_BUTTON_VALUES) if ctx.given("button") else ""
+        hold_ms = ctx.as_int("hold_ms", non_negative=True)
+        duration_ms = ctx.as_int("duration_ms", positive=True)
+        from_ox = ctx.as_float("from_offset_x")
+        from_oy = ctx.as_float("from_offset_y")
+        to_ox = ctx.as_float("to_offset_x")
+        to_oy = ctx.as_float("to_offset_y")
+        ctx.check_known()
+        out.update({"target": target})
+        if to:
+            out["to"] = to
+        if dx is not None:
+            out["dx"] = int(dx)
+        if dy is not None:
+            out["dy"] = int(dy)
+        if mode:
+            out["mode"] = mode
+        if button:
+            out["button"] = button
+        if modifiers:
+            out["modifiers"] = modifiers
+        if hold_ms is not None:
+            out["hold_ms"] = hold_ms
+        if duration_ms is not None:
+            out["duration_ms"] = duration_ms
+        if from_ox is not None:
+            out["from_offset_x"] = int(from_ox)
+        if from_oy is not None:
+            out["from_offset_y"] = int(from_oy)
+        if to_ox is not None:
+            out["to_offset_x"] = int(to_ox)
+        if to_oy is not None:
+            out["to_offset_y"] = int(to_oy)
+        if ctx.given("trusted"):
+            out["trusted"] = ctx.as_bool("trusted")
+        if expect is not None:
+            out["expect"] = expect
+        if timeout_ms is not None:
+            out["timeout_ms"] = timeout_ms
+        return out
+
+    if action == "upload":
+        ctx.require("files")
+        files = ctx.as_str_list("files") or []
+        if not files or any(not item.strip() for item in files):
+            ctx.fail(f"{ctx.where()} 的 files 至少需要一个非空文件路径。")
+        mode = ctx.as_enum("mode", UPLOAD_MODE_VALUES) if ctx.given("mode") else ""
+        ctx.check_known()
+        out.update({"files": files})
+        if ctx.given("target"):
+            _reject_blank(ctx, "target", "请给上传按钮或 input[type=file] 的引用/选择器。")
+            out["target"] = ctx.as_str("target")
+        if mode:
+            out["mode"] = mode
+        if expect is not None:
+            out["expect"] = expect
+        if timeout_ms is not None:
+            out["timeout_ms"] = timeout_ms
+        return out
+
+    if action == "download":
+        ctx.require("target")
+        target = ctx.as_str("target")
+        _reject_blank(ctx, "target", "请给触发下载的链接/按钮引用或 CSS 选择器。")
+        filename = ctx.as_str("filename")
+        _reject_blank(ctx, "filename", "要么提供合法文件名，要么省略让插件自动命名。")
+        ctx.check_known()
+        out.update({"target": target})
+        if filename:
+            out["filename"] = filename
+        if ctx.given("overwrite"):
+            out["overwrite"] = ctx.as_bool("overwrite")
+        if expect is not None:
+            out["expect"] = expect
         if timeout_ms is not None:
             out["timeout_ms"] = timeout_ms
         return out
@@ -1711,8 +2510,16 @@ def _validate_interact(ctx: _Ctx) -> dict:
                 "不想先聚焦某个元素就整个省略它。"
             )
         out["target"] = target
+    if modifiers:
+        out["modifiers"] = modifiers
     if hold_ms is not None:
         out["hold_ms"] = hold_ms
+    if ctx.given("no_popup_tracking"):
+        out["no_popup_tracking"] = ctx.as_bool("no_popup_tracking")
+    if ctx.given("trusted"):
+        out["trusted"] = ctx.as_bool("trusted")
+    if expect is not None:
+        out["expect"] = expect
     if timeout_ms is not None:
         out["timeout_ms"] = timeout_ms
     return out
@@ -1840,6 +2647,36 @@ def _validate_assist(ctx: _Ctx) -> dict:
         if width is not None and height is not None:
             out["width"] = width
             out["height"] = height
+        return out
+
+    if action == "dialog_status":
+        tab_id = _check_tab_id(ctx)
+        ctx.check_known()
+        return {"tab_id": tab_id}
+
+    if action in ("dialog_accept", "dialog_dismiss"):
+        ctx.require("dialog_id")
+        dialog_id = ctx.as_str("dialog_id")
+        _reject_blank(ctx, "dialog_id", "请提供 dialog_status 返回的 dialog_id。")
+        if action == "dialog_dismiss" and ctx.given("text"):
+            ctx.fail(f"{ctx.where()} 不接受 text：只有 dialog_accept 可以为 prompt 填文本。")
+        ctx.check_known()
+        out = {"dialog_id": dialog_id}
+        if action == "dialog_accept" and ctx.given("text"):
+            out["text"] = ctx.as_str("text")
+        return out
+
+    if action in ("operation_await", "operation_cancel"):
+        ctx.require("operation_id")
+        operation_id = ctx.as_str("operation_id")
+        _reject_blank(ctx, "operation_id", "请提供被弹窗挂起的 operation_id。")
+        if action == "operation_cancel" and ctx.given("wait_ms"):
+            ctx.fail(f"{ctx.where()} 不接受 wait_ms：它只用于 operation_await。")
+        wait_ms = ctx.as_int("wait_ms", positive=True) if action == "operation_await" else None
+        ctx.check_known()
+        out = {"operation_id": operation_id}
+        if wait_ms is not None:
+            out["wait_ms"] = wait_ms
         return out
 
     # request-help
@@ -1998,15 +2835,107 @@ _ACTION_ALIASES: dict[str, str] = {
     if alias != canonical
 }
 
+def _validate_video(ctx: _Ctx) -> dict:
+    action = ctx.action
+    tab_id = _check_tab_id(ctx)
+    ctx.check_known()
+    out: dict[str, Any] = {}
+    if action == "start":
+        if tab_id is not None:
+            out["tab_id"] = tab_id
+        dur = ctx.as_int("duration_sec", minimum=1, maximum=600)
+        if dur is not None:
+            out["duration_sec"] = dur
+        if ctx.given("quality"):
+            out["quality"] = ctx.as_enum("quality", VIDEO_QUALITY_VALUES)
+        return out
+    if action == "save":
+        ctx.require("filename")
+        _reject_blank(ctx, "filename", "请提供导出 MP4 文件名。")
+    if ctx.given("recording"):
+        out["recording"] = ctx.as_str("recording")
+    if ctx.given("browser"):
+        out["browser"] = ctx.as_str("browser")
+    if ctx.given("filename"):
+        out["filename"] = ctx.as_str("filename")
+    if ctx.given("overwrite"):
+        out["overwrite"] = ctx.as_bool("overwrite")
+    return out
+
+
+def _validate_record(ctx: _Ctx) -> dict:
+    action = ctx.action
+    ctx.check_known()
+    out: dict[str, Any] = {}
+    if ctx.given("output_name"):
+        out["output_name"] = ctx.as_str("output_name")
+    if action == "start":
+        if ctx.given("browser"):
+            out["browser"] = ctx.as_str("browser")
+        tab_id = _check_tab_id(ctx)
+        if tab_id is not None:
+            out["tab_id"] = tab_id
+        if ctx.given("url"):
+            out["url"] = ctx.as_str("url")
+        if ctx.given("purpose"):
+            out["purpose"] = ctx.as_str("purpose")
+        mpt = ctx.as_int("max_page_tokens", positive=True)
+        if mpt is not None:
+            out["max_page_tokens"] = mpt
+        if ctx.given("redact_values"):
+            out["redact_values"] = ctx.as_bool("redact_values")
+    return out
+
+
+def _validate_recipe(ctx: _Ctx) -> dict:
+    action = ctx.action
+    ctx.check_known()
+    out: dict[str, Any] = {}
+    if action == "list":
+        if ctx.given("site"):
+            out["site"] = ctx.as_str("site")
+        return out
+    ctx.require("name")
+    _reject_blank(ctx, "name", "请提供配方名称 name。")
+    out["name"] = ctx.as_str("name")
+    if action == "draft":
+        if ctx.given("description"):
+            out["description"] = ctx.as_str("description")
+        return out
+    if action == "run":
+        if ctx.given("params"):
+            raw_p = ctx.raw("params")
+            if not isinstance(raw_p, dict):
+                ctx.fail(f"{ctx.where()} 的 params 必须是键值对对象。")
+            out["params"] = dict(raw_p)
+        if ctx.given("use_session"):
+            out["use_session"] = ctx.as_bool("use_session")
+        if ctx.given("keep_session"):
+            out["keep_session"] = ctx.as_bool("keep_session")
+        if ctx.given("checked_run_id"):
+            out["checked_run_id"] = ctx.as_str("checked_run_id")
+        if ctx.given("browser"):
+            out["browser"] = ctx.as_str("browser")
+        tab_id = _check_tab_id(ctx)
+        if tab_id is not None:
+            out["tab_id"] = tab_id
+    return out
+
+
 _VALIDATORS = {
     "bsk_session": _validate_session,
     "bsk_page": _validate_page,
     "bsk_inspect": _validate_inspect,
+    "bsk_plan": _validate_plan,
+    "bsk_ledger": _validate_ledger,
     "bsk_debug": _validate_debug,
     "bsk_load_tools": _validate_load_tools,
     "bsk_interact": _validate_interact,
     "bsk_tabs": _validate_tabs,
     "bsk_assist": _validate_assist,
+    "bsk_video": _validate_video,
+    "bsk_record": _validate_record,
+    "bsk_recipe": _validate_recipe,
 }
 
 
