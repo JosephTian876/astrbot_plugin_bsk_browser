@@ -4,6 +4,14 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.5.0] - 2026-12-24
+
+### 新增
+
+- **陪伴小屋 CEP v2 通用能力面板与可选活动租约桥接（`cep_bridge.py`）**：
+  - 按需注册 `bsk_browser.main` 能力面板至陪伴小屋 `action.capabilities` 槽位，支持实时会话/环境体检、安全配置热更新与一键释放全部受管会话（带内联二次确认），全链路零密钥/零本机绝对路径暴露；
+  - 支持可选 `activity_lease` 扩展活动租约上报，未安装陪伴插件或关闭扩展协作时完全静默零副作用，严格保持独立 MIT OR AGPL-3.0-or-later 双许可边界。
+
 ## [0.4.0] - 2026-12-23
 
 全面对齐腾讯 BrowserSkill `bsk 0.7.1`（协议 `2.1`）的大版本架构升级：解除 `legacy_tools: false` 下的诊断与发图盲区、引入多步批处理 `bsk_plan` 与无 JS 结构化读取（`read`/`extract`/`view`）、原生弹窗/操作恢复、Intent WAL `bsk_ledger` 核销、全量 129 项 `RpcErrorReason` 映射、VOM v2 / `@vom-diff 1` 增量解析、严格上传白名单与下载沙箱、可选 Windows 前台 daemon 托管与 3 个选配静态扩展工具。**100% 启动期静态注册（零轮中 `func_tool` 修改，严格保护 LLM KV 前缀缓存），完全向后兼容既有配置。**
