@@ -1,33 +1,30 @@
 # astrbot_plugin_bsk_browser — 架构与实施方案
 
-> 版本：v0.3.2（8 个主工具 + 8 个兼容旧工具；默认只注册 12 个）
-> 目标读者：实现该插件的工程师（含 subagent）
-> 依据：本仓库外的调研资料（6 份调研报告，未随仓库分发）+ 本机实测
+> 版本：`v0.5.0`（13 个静态工具族 / 94 action + 8 个兼容旧工具；默认静态激活 15 个，关闭 `legacy_tools` 为 11 个且零能力损失）
+> 目标协议：腾讯 BrowserSkill `bsk CLI 0.7.1` / `Protocol 2.1`
 >
-> 全部数字（工具数、action 数、用例数、字符数）均为实测值，未估算。
-> 唯一事实源是 `bsk/tools.py`（工具规格）与 `tests/`（测试），本文若与代码冲突以代码为准。
+> 全部数字（模块行数、工具数、action 数、配置数、用例数、字符数）均为本机实测值，未估算。
+> 唯一事实源是 `bsk/tools.py`（工具规格）、`_conf_schema.json` / `bsk/config.py`（配置）与 `tests/`（测试），本文若与代码冲突以代码为准。
 >
-> **可交互架构图**：`docs/architecture.html`（用浏览器打开，支持明暗主题、缩放、
-> 语义检索、关系追踪、导览视图）。源文件是 `docs/architecture.json`，
-> 用 archify 重新渲染即可；图里声明了代码证据（`bsk/tools.py` 的 `TOOL_SCHEMAS`），
-> 渲染时会校验仓库 revision 是否与图一致。
+> **可交互架构图**：`docs/architecture.html`（直接用浏览器打开，支持明暗主题、5 个导览视图聚焦与节点说明；静态高分预览图见 `docs/architecture.png`，结构清单见 `docs/architecture.json`）。
 
 ---
 
 ## 1. 项目目标
 
-把本机 `bsk` CLI（腾讯 BrowserSkill）包装成 AstrBot 的 LLM 可调用工具，让机器人能操作用户已登录的真实浏览器。
+把本机 `bsk` CLI（腾讯 BrowserSkill，推荐 `0.7.1+`）包装成 AstrBot 的 LLM 可调用静态工具集，让机器人能操作用户已登录的真实浏览器，并在可选安装陪伴小屋时通过纯字典 CEP v2 协议暴露安全可控的能力面板与活动租约。
 
-**核心价值**：AstrBot 现有浏览器插件都是"开一个干净的无头浏览器"，用不了用户已登录的账号。本插件复用用户的真实登录态。
+**核心价值**：AstrBot 现有浏览器插件多为「另开干净的无头浏览器」，无法利用用户的真实登录态。本插件复用用户日常浏览器（Chrome / Edge / Firefox BiDi）的登录态，同时把高危能力与文件边界严格关在沙箱和管理员门控之内。
 
-非目标（明确不做，避免范围蔓延）：
-- 不**默认**开放 `evaluate`（执行任意 JS）—— 安全风险；v0.1.0 起它作为独立工具 `bsk_evaluate` 提供，但默认关闭且强制管理员（见 §5 D7）
-- 不捆绑 `bsk` 二进制 —— 合规红线，必须用户自装
-- 不支持远程（非 loopback）模式 —— bsk 远程模式本身不支持文件传输
+明确的非目标（防止范围与安全边界失控）：
+- 不默认开放 `evaluate`（任意 JS 执行）与 `upload`（本地文件上传）—— 必须由管理员显式开启，并叠加独立管理员闸/目录白名单；
+- 不捆绑、不分发 `bsk` 二进制或上游源码 —— 合规红线，必须由用户自装；
+- 不向外部插件（包括陪伴小屋）暴露 `web.fetch_article` 或任何面向公网 URL 的抓取服务 —— 严禁把用户已登录浏览器 Cookie 暴露到不可信网页抓取链路；
+- 不支持远程（非 loopback）模式 —— `bsk` 远程模式本身不支持文件传输。
 
 ---
 
-## 2. 硬约束（全部来自 AstrBot 4.28.1 源码实证，不可违反）
+## 2. 硬约束（全部来自 AstrBot 4.28+ / 4.30+ 源码实证，不可违反）
 
 | # | 约束 | 源码证据 | 违反后果 |
 |---|---|---|---|
@@ -36,76 +33,78 @@
 | **C3** | 绝不定义 `__del__` | `star_manager.py` L1944-1963 是 `if "__del__" in ...: ... elif "terminate" in ...` | 定义了 `__del__` → `terminate()` **永不执行** → 子进程/会话泄漏 |
 | **C4** | `terminate` / `initialize` 必须定义在插件类自己的 `__dict__` 里 | 同上，用 `cls.__dict__` 判断 | 继承来的不算，钩子不触发 |
 | **C5** | 配置 schema 的 `type` 必须在 `DEFAULT_VALUE_MAP` 白名单内 | `int/float/bool/string/text/list/file/object/template_list/dict` | 非法 type → `TypeError` 插件**加载失败** |
-| **C6** | `@filter.llm_tool` 的 docstring `Args:` 段是参数 schema 的唯一来源（不读函数类型注解） | `star_handler.py` L633-665 | 漏写 `Args:` → schema 为空且**静默失效**；类型名非法 → `ValueError` 加载失败 |
-| **C7** | `Star.__init__(self, context, config=None)`，config 必须有默认值 | 框架用关键字参数调用 | 无默认值 → 无配置时实例化失败 |
-| **C8** | 插件是单例，消息处理是并发 task | `metadata.star_cls` 实例化一次；`event_bus.py` `asyncio.create_task` | 多用户并发进入同一实例 → 必须按 umo 隔离状态 + 加锁 |
+| **C6** | `@filter.llm_tool` 的 docstring `Args:` 段是旧工具参数 schema 的唯一来源（不读函数类型注解） | `star_handler.py` L633-665 | 漏写 `Args:` → schema 为空且**静默失效**；类型名非法 → `ValueError` 加载失败 |
+| **C7** | `Star.__init__(self, context, config=None)`，`config` 必须有默认值 | 框架用关键字参数调用 | 无默认值 → 无配置时实例化失败 |
+| **C8** | 插件是单例，消息处理是并发 task | `metadata.star_cls` 实例化一次；`event_bus.py` `asyncio.create_task` | 多用户并发进入同一实例 → 必须按 `umo`/`user` 隔离状态 + 加锁 |
 | **C9** | AstrBot 自带 Python 3.12；Windows 下 `sys.stdout.encoding = gbk` | 实机实测 | 不显式指定 UTF-8 → `UnicodeDecodeError`（在 reader 线程抛，主线程只看到 `None`） |
+| **C10** | 禁止在轮中改写 `req.func_tool`（KV 缓存与 `deferred_tool_search` 不变式） | AstrBot 4.30+ `DeferredToolSession` 轮前冻结 + LLM 前缀缓存 | 轮中 `add_tool`/`remove_tool` 击穿整段对话 KV 缓存，且不会更新已冻结的延迟工具索引 |
+| **C11** | 全仓产品代码零 `import logging` / `logging.getLogger` | AstrBot 插件市场自动静态审核规范 | 审核直接拒稿（即使放在 `except ImportError:` 回退分支中也会被拦截） |
 
 ---
 
 ## 3. 分层架构
 
-**设计原则：框架耦合只允许出现在 `main.py` 一个文件里。`bsk/` 包是纯 Python，既不 import astrbot，也不 import `logging`（内置日志模块），可脱离框架单测。**
+**设计原则：框架耦合只允许出现在 `main.py` 一个文件里；全仓 19 个产品模块零 `import logging`；`bsk/` 核心纯逻辑包与顶层 `cep_bridge.py` 均不依赖 `astrbot`，均可脱离框架高速单测。**
 
-日志由 `main.py` 从 `astrbot.api` 取来后**注入**（`BskService(..., logger=...)` → `SessionManager` / `SessionJournal`），`bsk/` 侧只声明接口（`bsk/logger.py` 的 `LoggerLike`）并提供 `NULL_LOGGER` 兜底。这条约束有双重来源：插件市场审核要求 logger 必须来自 `astrbot.api`、不得使用内置 logging 模块；而本仓库的分层约束又不允许 `bsk/` 依赖框架。依赖注入是同时满足两者的唯一路径（审核原文亦明确许可该方式）。
+日志由 `main.py` 从 `astrbot.api` 取来后**注入**（`BskService(..., logger=...)`、`BskCepBridge(..., logger=...)` → `SessionManager` / `SessionJournal` / `DaemonSupervisor`），子模块侧只声明接口（`bsk/logger.py` 的 `LoggerLike`）并提供无状态 `NULL_LOGGER` 兜底。这条设计同时满足 AstrBot 插件市场规范（C11）与分层解耦要求，并由 `tests/test_logger_injection.py` 与 `tests/test_cep_bridge.py` 的 AST 扫描静态锁死。
 
 ```
-┌──────────────────────────────────────────────────────────┐
-│  main.py   ← 唯一的框架耦合层（必须叫 main.py，见 C1）      │
-│  · BskBrowserPlugin(Star)  插件类、配置读取、生命周期钩子   │
-│  · @filter.llm_tool 薄适配函数（必须在此，见 C2）           │
-│  · 从 astrbot.api 取 logger 与插件数据目录，向下注入         │
-│    职责仅：参数解包 → 调用 bsk/ 服务 → 转成框架返回值        │
-└───────────────────────┬──────────────────────────────────┘
-                        │ 只依赖 bsk/ 包的公开 API
-┌───────────────────────▼──────────────────────────────────┐
-│  bsk/   ← 纯逻辑层（零 astrbot 依赖，可单测）               │
-│  · logger.py    日志接口 LoggerLike + 空实现 NullLogger     │
-│  · paths.py     插件数据目录解析与降级（journal/截图共用）   │
-│  · models.py    数据模型（Session、Page、Shot、Result）     │
-│  · errors.py    bsk 退出码/错误码 → 分类异常 → 中文提示      │
-│  · config.py      原始 dict → 强类型 Settings（含校验与兜底）│
-│  · cooperation.py bsk 0.4.x/0.5.0 协作控制协议与凭证分类     │
-│  · runner.py      子进程调用：异步、无黑框、超时、UTF-8 容错 │
-│  · session.py   会话生命周期：umo→session 映射、锁、显式 stop│
-│  · pages.py     VOM 语义解析：标题提取、ref 提取、截断       │
-│  · shots.py     截图：唯一路径、魔数校验、清理              │
-│  · journal.py   会话所有权 journal：原子写、损坏即忽略      │
-│  · tools.py     8 个主工具的规格唯一事实源（见 §3.1）        │
-│  · service.py   业务编排（tools 的纯逻辑实现，不含装饰器）   │
-└──────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│  顶层适配层（位于 bsk/ 之外）                                   │
+│  ┌────────────────────────────────────────────────────────┐  │
+│  │ main.py（2,875 行）← 唯一 import astrbot 的文件（C1/C2）  │  │
+│  │ · BskBrowserPlugin(Star) 生命周期、权限门、热更新配置     │  │
+│  │ · 21 个 @filter.llm_tool 薄适配 + bsk_inspect 发图流    │  │
+│  │ · 从 astrbot.api 取 logger 与 StarTools 数据目录向下注入 │  │
+│  └──────────────────┬───────────────────────┬─────────────┘  │
+│                     │                       │ 鸭子类型桥接     │
+│                     │                       ▼                │
+│                     │  ┌──────────────────────────────────┐  │
+│                     │  │ cep_bridge.py（1,391 行）         │  │
+│                     │  │ · 顶层 MIT-Safe CEP v2 桥接       │  │
+│                     │  │ · 零 astrbot/logging/私有插件导入 │  │
+│                     │  │ · 8 安全项 + 3 运维动作 + 可选租约 │  │
+│                     │  └──────────────────────────────────┘  │
+└─────────────────────┼────────────────────────────────────────┘
+                      │ 只依赖 bsk/ 公开 API
+┌─────────────────────▼────────────────────────────────────────┐
+│  bsk/（16,531 行 / 17 模块）← 纯逻辑层（零 astrbot、零 logging）│
+│  · logger.py       (93 行)   LoggerLike 协议 + NullLogger    │
+│  · paths.py       (198 行)   数据目录解析与降级（永不抛异常）  │
+│  · models.py      (563 行)   数据模型（Session/Page/Shot 等） │
+│  · errors.py      (871 行)   7 档退出码 + 129 项 RpcError     │
+│  · config.py     (1114 行)   27 项配置强类型解析 + 框架探测   │
+│  · cooperation.py (588 行)   0.4.x–0.7.1 协作控制与凭证周期   │
+│  · daemon.py      (246 行)   三方版本体检 + 可选前台托管       │
+│  · sandbox.py     (354 行)   纯 is_relative_to() 严格路径沙箱 │
+│  · runner.py      (512 行)   异步无黑框子进程 + UTF-8 + 环境  │
+│  · session.py    (2651 行)   会话隔离、并发锁、令牌启动、WAL  │
+│  · pages.py       (583 行)   VOM v1/v2 与 @vom-diff 1 解析   │
+│  · shots.py       (468 行)   截图唯一路径、魔数校验、自动清理 │
+│  · journal.py     (450 行)   会话所有权台账（原子写+容错）    │
+│  · tools.py      (3060 行)   13 静态工具族/94 action 事实源   │
+│  · service.py    (3734 行)   核心业务编排                     │
+│  · service_v040.py(1019 行)  0.7.1 扩展编排 Mixin             │
+└──────────────────────────────────────────────────────────────┘
 ```
 
-### 3.1 `bsk/tools.py` 的职责（为什么它必须零框架依赖）
+### 3.1 `bsk/tools.py` 的职责（13 个静态工具族 / 94 action 的唯一事实源）
 
-这个模块是 **8 个主工具规格的唯一事实源**，只做四件事，全是纯函数：
+这个模块是全部 **13 个现代静态工具族（10 个核心 81 action + 3 个选配 13 action = 94 action）** 的规格唯一事实源，全是纯函数：
 
 | 导出 | 职责 |
 |---|---|
-| `TOOL_ACTIONS` | 工具名 → 该工具声明的 action 元组（`bsk_session` 3 个、`bsk_page` 5 个、`bsk_inspect` 6 个、`bsk_debug` 24 个、`bsk_load_tools` 1 个、`bsk_interact` 9 个、`bsk_tabs` 6 个、`bsk_assist` 3 个，合计 57 个） |
-| `TOOL_SCHEMAS` | 工具名 → 完整 JSON Schema。`action` 的 `enum`、`debug_action` 的 24 项枚举、`device` 的 7 个预设等**都从上面的枚举生成**，不手抄 |
-| `TOOL_DESCRIPTIONS` | 工具名 → 给模型看的中文描述。⚠️ 当前注册路径下，模型真正看到的描述来自 `main.py` 的 docstring（`@filter.llm_tool` 只从 docstring 取 `description`，覆写管线只替换 `parameters`）；这个字典目前由 `tests/test_tools.py` 校验"非空且是中文"，是描述的**规约与回归基准**，尚未接线到注册管线 |
-| `normalize_args` / `validate` | 参数归一化（同时接受 `snake_case` 与 `camelCase`）与**逐 action 校验**；失败抛 `BskToolError`，`str()` 出来就是给模型看的中文提示 |
+| `TOOL_ACTIONS` | 工具名 → 该工具声明的 action 元组：`bsk_session` (10)、`bsk_page` (7)、`bsk_inspect` (9)、`bsk_plan` (2)、`bsk_ledger` (2)、`bsk_debug` (24)、`bsk_load_tools` (1)、`bsk_interact` (12)、`bsk_tabs` (6)、`bsk_assist` (8)；以及选配 `bsk_video` (6)、`bsk_record` (2)、`bsk_recipe` (5) —— 合计 **13 族 / 94 个 action** |
+| `TOOL_SCHEMAS` | 工具名 → 完整 JSON Schema。全部枚举（`action`、24 项 `DEBUG_ACTIONS`、7 种 `DEVICE_PRESETS`、10 种 `PLAN_STEP_ACTIONS`、`EXTRACT_ACTION_VALUES`、`WAIT_ELEMENT_STATES` 等）均从常量派生，不手抄 |
+| `TOOL_DESCRIPTIONS` | 工具名 → 精炼中文工具描述。已在 `main.py` 的 `_apply_tool_schemas()` 中同步覆写到 `tool.description`（缺失时安全保留 docstring 描述，绝不置空），彻底消除 docstring 与规格表的重复漂移 |
+| `normalize_args` / `validate` | 参数归一化（兼容 `snake_case`、`camelCase` 与连字符写法）与**逐 action 校验**；失败抛 `BskToolError`，`str()` 直接输出给模型的可操作中文提示 |
 
-**为什么这一层不能依赖 astrbot**：三条理由，缺一条这个设计就不成立。
+**为什么这一层必须零框架依赖**：
+1. 它是被覆写进框架的载荷本身，与 `main.py` 的薄适配层解耦（满足 C2）；
+2. AstrBot 的 Schema 方言白名单是 `{string, number, object, array, boolean}`（不含 `integer`），所有整数语义参数统一声明为 `"number"` 并在 `validate` 中做整数性与上下界检查；
+3. 94 个 action 的逐分支参数校验（含 `bsk_plan` 1–20 步嵌套步骤校验）可脱离 AstrBot 和真实浏览器高速单测。
 
-1. **它是被覆写进框架的载荷本身。** `main.py` 只是把 `TOOL_SCHEMAS` 的值 deepcopy 到已注册工具上（§5 D8）。如果把 schema 的构造写进 `main.py`，那 `main.py` 就从「薄适配层」变成「规格 + 适配混在一起」，C2 逼出来的分层立刻失效。
-2. **AstrBot 的 Schema 方言不是通用 JSON Schema，必须能独立验证。** 框架的类型白名单是 `{string, number, object, array, boolean}` —— **没有 `integer`**，因为 AstrBot 的 `spec_to_func` 走的是它自己的那套转换。所以本模块里所有整数语义的参数（`limit`、`max_depth`、`timeout_ms`、`width`…）一律声明成 `"number"`，整数性与范围改由 `validate` 在运行时检查。这类"方言"约束只有在能脱离框架反复跑单测时才好守。
-3. **per-action 校验天然是纯逻辑。** DSH 的结构是「公共 schema 只有 `action` 必填、其余参数是扁平并集，真正的必填/互斥/范围校验在 handler 里做」。本插件复刻了这个两层结构，但把第二层下沉成了纯函数 —— 于是 57 个 action 的校验分支可以用 `tests/test_tools.py`（103 个用例）直接覆盖，不需要启动 AstrBot、不需要真实浏览器。
-
-**为什么 `required` 只写 `action`**：AstrBot 的 `spec_to_func` 只构造 `{type: "object", properties}`，**不生成 `required`**。我们走的是「装饰器注册后覆写 `parameters`」这条路（§5 D8），覆写后的 schema 会被原样交给 provider，所以这里写的 `required: ["action"]` 是**真的会传给模型**的（DSH 侧同样如此）。其余参数的必填仍然只能靠 `validate` 在运行时报中文错 —— AstrBot 读不懂 per-action 的必填。
-
-**归一化约定**：`normalize_args` 把键名统一成内部 `snake_case`，同时接受 DSH 文档里的 `camelCase` 与连字符写法（`scroll-to` → `scroll_to`）。它**不抛异常** —— 非法输入原样跳过，真正的报错交给 `validate`，这样错误消息才能说清是哪个参数。
-
-**静态保障**：`bsk/` 零 astrbot、零 `logging` 这条约束由 `tests/test_logger_injection.py` 用 AST 扫描钉死（不是关键字搜索），`verify_release_ready.py` 里另有一道同样的检查。本模块只用标准库的 `json` 与 `re`（都是纯 C 模块，不参与 `bsk.logger` 的注入链）。
-
-**数据落盘位置**：会话所有权 journal 与截图默认都落在**插件数据目录** `data/plugin_data/astrbot_plugin_bsk_browser/` 下（由 `bsk/paths.py` 统一解析，见 §4.7）。该目录由 `main.py` 通过 `StarTools.get_data_dir("astrbot_plugin_bsk_browser")` 取得后注入；取不到时逐级降级，最终退回系统临时目录，**任何一步都不抛异常**（它在插件加载路径上，抛异常等于插件加载失败）。
-
-**为什么这样分**：
-- `C2` 强制工具函数必须在 `main.py`。若把业务逻辑也写进去，`main.py` 会变成数千行巨石（v0.1.0 的骨架就已经是 44KB 单文件；当前 `main.py` 是 2307 行 / 约 114KB，其中相当一部分还是**不可避免**的 16 个工具函数本身）。
-- 因此让 `main.py` 只做薄适配：每个工具函数 5-15 行，负责"取参数、调 service、包结果"。16 个工具的 schema、归一化、逐 action 校验全部下沉到 `bsk/tools.py`（§3.1）—— 那是本次改造把 `main.py` 的体积增长摁住的关键：**多出来的 8 个主工具几乎没有给 `main.py` 增加规格代码**，只增加了分派与渲染。
-- 真正的逻辑在 `bsk/service.py`（当前 3374 行）及其依赖，不 import astrbot，所以可以直接 `pytest` 跑，不需要启动 AstrBot。`bsk/` 包当前合计 11761 行。
-- 同理 `bsk/` 也不 import 内置 `logging`：日志能力同样通过注入获得，未注入时走 `NULL_LOGGER`。这让"脱离框架单测"这条价值不被日志需求侵蚀 —— 单测里既不产生日志输出，也不需要搭建日志设施。
+**数据落盘位置**：由 `main.py` 通过 `StarTools.get_data_dir("astrbot_plugin_bsk_browser")` 注入 `Settings.data_dir`，由 `bsk/paths.py` 统一解析，失败逐级降级至系统临时目录，任何一步绝不抛异常。
 
 ---
 
@@ -113,712 +112,301 @@
 
 ### 4.1 `bsk/errors.py`
 
-```python
-class BskError(Exception):
-    """bsk 调用失败的基类。"""
-    code: str          # bsk 的 error code，如 "not_found"
-    exit_code: int     # 进程退出码
-    friendly: str      # 给用户看的中文提示
+退出码映射（7 档，`0–6`，对齐 `bsk 0.7.1`）：
+- `0` 成功 / `1` 用户错误（含 clap 参数解析） / `2` 协议传输 / `3` 浏览器 CDP / `4` 超时 / `5` 版本不匹配 / `6` `EXIT_DIALOG_PENDING`（原生 JS 对话框挂起操作）。
 
-class BskNotInstalled(BskError): ...   # 找不到 bsk 可执行文件
-class BskTimeout(BskError): ...        # 超时
-class BskSessionGone(BskError): ...    # code == "not_found" → 可重建会话
-class BskSessionBusy(BskError): ...    # code == "session_busy" → 可短暂重试
-class BskOutcomeUnknown(BskError): ... # 动作结果未知 → 禁止重试
-class BskProtocolError(BskError): ...  # 输出不是 JSON（如 clap 参数错误）
-```
-
-退出码映射（实测 6 档）：`0` 成功 / `1` 用户错误 / `2` 协议传输 / `3` 浏览器CDP / `4` 超时 / `5` 版本不匹配。
+除分层异常（`BskNotInstalled`、`BskTimeout`、`BskSessionGone`、`BskSessionBusy`、`BskOutcomeUnknown`、`BskProtocolError`）外，内置全量 **129 项** `RpcErrorReason` 精细中文指导（`ALL_RPC_ERROR_REASONS` / `RPC_REASON_FRIENDLY`），按 `data.reason` 精确区分协作凭证失效（10 类）、非会话类 `not_found`（9 类）、结果未知禁重试（6 类 `OUTCOME_UNKNOWN_REASONS`）、原生弹窗阻塞、Firefox 增强模式需求与本地配对需求。
 
 ### 4.2 `bsk/runner.py`
 
-唯一与子进程打交道的地方。
-
-```python
-class BskRunner:
-    def __init__(self, bsk_path: str, default_timeout: float): ...
-    async def run(self, args: list[str], timeout: float | None = None) -> BskResult: ...
-```
-
-必须处理的坑（全部实测确认）：
-1. `asyncio.create_subprocess_exec(*args)` —— 列表参数，不过 shell（无注入面）
-2. 超时必须包住 `communicate()` —— Windows 下 daemon 继承管道句柄可能导致永不返回
-3. 超时后：先关 stdin 给 15 秒宽限（Windows 取消语义），再 `kill()`
-4. stdout/stderr 显式 `.decode("utf-8", errors="replace")` —— 见 C9
-5. 错误 JSON 走 stdout 不是 stderr；clap 参数错误是 stderr 纯文本 → 解析必须容错
-6. 退出码非 0 即失败，不能靠解析 JSON 判成败
-7. Windows（`sys.platform == "win32"`）下注入 `creationflags=subprocess.CREATE_NO_WINDOW`，避免桌面无控制台环境下每次调用 `bsk.exe` 闪现黑框；非 Windows 严禁传入该参数
-8. `bsk/` 中只有本模块可直接导入 `subprocess`；`BskService.probe_browser()` 亦经由 `runner.run_or_raise` 异步执行，绝不在事件循环上同步调用 `subprocess.run`
+`bsk/` 中唯一与子进程打交道的模块：
+1. `asyncio.create_subprocess_exec(*args)` —— 列表参数，绝不走 shell；
+2. 超时包住 `communicate()`，超时先关 stdin 给 15 秒宽限再 `kill()`；
+3. stdout/stderr 显式 `.decode("utf-8", errors="replace")`（满足 C9）；
+4. 错误 JSON 走 stdout，clap 报错走 stderr，退出码非 0 即判失败；
+5. Windows（`sys.platform == "win32"`）注入 `creationflags=subprocess.CREATE_NO_WINDOW`，彻底消除桌面端闪黑框；非 Windows 严禁传入；
+6. 支持 `extra_env` 与默认透传 `BSK_SESSION_IDLE`（`idle_release_sec + 60s`），使会话最长空闲时间扩展至 3600 秒；`BskService.probe_browser()` 亦经本模块异步执行，绝不阻塞事件循环。
 
 ### 4.3 `bsk/session.py`
 
-```python
-class SessionManager:
-    async def acquire(self, key: str) -> BskSession: ...   # 取或建
-    async def release(self, key: str) -> None: ...         # 显式 stop
-    async def release_all(self) -> None: ...               # terminate 用
-```
-
-**必须遵守**：
-- `session stop <ID>` 的 id 是位置参数（唯一例外，其余命令用 `--session`）
-- 每个 key 一把 `asyncio.Lock`，禁止同 session 并发（bsk 同时只允许 1 个 in-flight，否则 `session_busy`）
-- 绝不使用 `session stop --all` —— 会停掉别的程序（如 DSH）创建的会话
-- 会话失效靠"用失败触发重建"（`not_found` → 重建 → 重试 1 次），不要每次操作前先探测
-- `terminate` 里必须 `try/finally` 全部 stop，否则留下 Agent Window 打扰用户
-- `session_busy` 等 100ms 重试一次；`outcome_unknown` 禁止重试并标记会话为不确定态
+- `session stop <ID>` 使用位置参数（唯一例外）；绝不使用 `session stop --all`（防止误停 DSH 等外部程序的会话）；
+- 每个会话键一把 `asyncio.Lock`，同会话严格串行（防 `session_busy`）；
+- 会话失效按需重建（`not_found` → 重建 → 仅安全读/幂等路径重试），`session_busy` 等待 100ms 重试 1 次；
+- `outcome_unknown` 禁止自动重试并置入 `uncertain` 写保护态，只放行只读操作直至 `bsk_ledger(action="resolve")` 核销或会话重建；
+- `terminate()` 经 `try/finally` 释放全部受管会话。
 
 ### 4.4 `bsk/pages.py`
 
-`observe` 返回的是带标记的缩进文本树，不是 JSON 结构：
-
-```
-@vom 1
-@view 910x604
-@layers 1 focus=L1
-L1 page
-  RootWebArea "Example Domain"
-    paragraph "……"
-    @e1 link "Learn more" [→ iana.org]
-```
-
-必须解析出：页面标题（`RootWebArea "..."`）、可交互元素（`@eN role "name"`）、ref 总数、是否截断。
-
-**注意**：`observe` 没有独立 `title`/`url` 字段，只能正则提取。
-**注意**：`snapshot` 与 `observe` 实测输出逐字节相同且都不带截图 → 只调 `observe`。
+原生兼容 `bsk 0.7.1` 的三种页面表示：
+1. **VOM v1 / VOM v2 全量树**（`@vom 1` / `@vom 2`）：解析 `@view`、紧凑状态头 `[state ... obs=oN url="..." title="..."]`、`RootWebArea` 标题、正文与 `@eN role "name"` 及 VOM v2 方括号注解（`[→ host]` / `[field: "..."]` / `[ctx: ...]`）；
+2. **VOM 增量补丁**（`@vom-diff 1`）：保留 `+/-`/上下文行与新增可交互元素，不误报「页面没有可交互元素」；
+3. **无变化回执**（`unchanged`）：紧凑提示沿用现有元素编号。
 
 ### 4.5 `bsk/shots.py`
 
-- 必须自己指定绝对路径并保证唯一（含 session_id + 时间戳），否则并发互相覆盖
-- `--out` 会覆盖已有文件
-- 拿到路径后三重校验：文件存在、大小 == `byte_size`、前 8 字节魔数（某些 Chromium 构建请求 png 却返回 JPEG）
-- 定期清理，避免磁盘无限增长
-- 给 LLM 前考虑降采样（1850×1208 的原图很贵）
+- 唯一绝对路径（`<shots>/<session_id>/<ts>_<nonce>.png`），并发互不覆盖；
+- 三重校验：文件存在、字节数匹配 `byte_size`、前 8 字节魔数识别（兼容 Chromium 请求 png 返回 JPEG）；
+- 定期自动清理（保留最新 50 张并删除超过 1 天的旧图）。
 
 ### 4.6 `bsk/config.py`
 
-把 AstrBot 传来的原始 dict 转成强类型 `Settings`，对每一项做类型校验和兜底（配置可能被用户填成任何东西）。
-
-`Settings` 另有一个**注入项**（不是用户配置项）`data_dir`：插件数据目录，由 `main.py` 传入。
-空串表示"未注入"，此时 journal 与截图走临时目录降级。它**不**写进 `_conf_schema.json` ——
-用户不该也无法在配置页填它。`parse_settings(raw, *, data_dir="")` 以关键字参数接收。
-
-用户显式配置的 `screenshot_dir` / `journal_path` **优先级最高且不变**：填了就一律用用户填的，
-注入的 `data_dir` 不得覆盖它。
+- 将任意原始 dict 收敛为强类型 `Settings`（27 项用户配置 + 1 项注入 `data_dir`），永不抛异常；
+- `read_framework_tool_timeout()` 读取宿主 `tool_call_timeout` 用于超时钳制；
+- `read_framework_tool_schema_mode()` 按会话 UMO 探测宿主 `tool_schema_mode`（按优先级兼容 AstrBot 4.30+ `agent.config.misc.tool_schema_mode`、`agent_runner.config.misc.tool_schema_mode` 与旧版 `provider_settings.tool_schema_mode`）。
 
 ### 4.7 `bsk/logger.py` 与 `bsk/paths.py`
 
-这两个模块是本次为过审新增的，都是纯标准库、零 astrbot 依赖。
+- `LoggerLike` 协议（`debug`/`info`/`warning`/`error`/`exception`，惰性 `%`-格式化）+ 无状态 `NULL_LOGGER`；
+- `resolve_data_dir()` / `default_journal_path()` / `default_shot_dir()` 统一解析插件数据目录并在不可用时静默降级至 `<系统临时目录>/astrbot_bsk_browser`。
 
-`bsk/logger.py` —— 日志接口的接缝：
+### 4.8 `bsk/cooperation.py`
 
-```python
-@runtime_checkable
-class LoggerLike(Protocol):          # debug/info/warning/error/exception
-    def info(self, msg: object, *args: Any, **kwargs: Any) -> None: ...
+纯函数实现 `bsk 0.4.x / 0.5.0 / 0.7.1` 协作控制协议：
+- 自动探测 `bsk cooperate` 能力，按 `none` / `targeted` / `strict` / `strict_bootstrap` 分类命令；
+- 严格提取 `cooperate sync` 顶层 `observation_id`（绝不误用嵌套字段）；
+- 兼容 `0.7.1` 非共享 Agent Window 标签页免 `--observation` 放宽规则与旧版 `bsk <= 0.3.3` 零开销回退。
 
-class NullLogger:                    # 什么都不做，也永不抛异常
-    __slots__ = ()
-    ...
+### 4.9 `bsk/sandbox.py`
 
-NULL_LOGGER = NullLogger()           # 全局共用的兜底实例（无状态）
-```
+全路径边界只使用 `Path.resolve().is_relative_to(...)` 真实规范化路径包含判断（不做易绕过的黑名单字符串匹配），同时收敛外部文件名防路径穿越与 Windows 保留设备名：
+- **上传**（`uploads/` + `allowed_upload_dirs` 白名单，且受 `enable_upload=False` 默认门控）；
+- **下载**（强制落盘 `downloads/<session>/` + `verify_download_size` 体积上限 + 自动清理）；
+- **离线观察**（`--save-full` 与 `bsk_inspect(view)` 严格限定在 `observations/` 内，防任意文件读取）；
+- **录屏与轨迹**（分别限定在 `videos/` 与 `traces/`）。
 
-- 调用约定与标准库一致：**惰性 %-格式化**（`logger.info("会话 %s 已重建", key)`）。
-  不能改成 f-string —— 那样日志级别被关掉时仍会白做一次拼接与格式化。
-- `exception()` 必须在：`main.py` 的兜底分支用它，靠的是"记录当前异常"这一语义。
-- 未注入时调用点无条件走 `NULL_LOGGER`，而不是在几十处写 `is not None` 判断 ——
-  漏掉一处就是一个 `AttributeError`，且偏偏出现在最不该出问题的降级路径上。
+### 4.10 `bsk/daemon.py`
 
-`bsk/paths.py` —— 落盘位置的统一解析：
+- `check_version_health()`：比对 `cli_version`、`daemon_version`、`extension_version`、`version_skew_browsers`、`last_protocol_mismatch` 与 `local_auth`，生成具体中文排查建议；
+- `DaemonSupervisor`：仅在 `manage_daemon=True` 时启用；先以 `BSK_AUTO_START=0` 探测是否已有外部 daemon，已有则不接管、卸载时绝不误关外部进程；仅回收本实例自行拉起的前台 daemon。
 
-```python
-def resolve_data_dir(data_dir, logger=None) -> Path:      # 可用则用之，否则降级
-def default_journal_path(data_dir, logger=None) -> Path:  # <data_dir>/sessions.json
-def default_shot_dir(data_dir, logger=None) -> Path:      # <data_dir>/shots
-```
+### 4.11 `bsk/service_v040.py`
 
-降级顺序（**必须保留容错**，这是审核明确要求的）：
+`_V040ServiceMixin` 承担 `bsk 0.7.1` 扩展编排（`open_url`、`sync_page`、`browsers_info`、`browser_enhance`、`run_plan`、`run_step`、`read_dom`、`extract_data`、`view_observation`、`dialog`、`operation`、`ledger`、`wait_for_element`、`wait_ms`、`video`、`record`、`recipe`、`cli_version`、`ensure_daemon`），避免 `bsk/service.py` 无限膨胀。
 
-1. `data_dir` 非空、可创建、可写 → 用它（正常路径，`data/plugin_data/astrbot_plugin_bsk_browser`）；
-2. 否则 → 退回系统临时目录下的 `<系统临时目录>/astrbot_bsk_browser`（journal 在其下，
-   截图在 `<系统临时目录>/astrbot_bsk_browser/shots`），记一条 warning；
-3. **任何一步都不抛异常** —— 它在插件加载路径上，抛异常等于插件起不来。
+### 4.12 `cep_bridge.py`（顶层独立适配层）
 
-第 2 条为什么不能删：`StarTools.get_data_dir()` 失败时会抛异常，而 journal 与截图
-都必须有个可写的落点，"数据目录拿不到"不该升级成"插件不可用"。降级只影响数据的
-存放位置（临时目录会被操作系统清理），不影响功能。
-
-`data_dir` 传非字符串（数字、`None`、列表……）或非法路径（含空字节、Windows 保留
-设备名）时同样按"未注入"降级，而不是抛 `TypeError`。返回的路径**总是绝对的**：
-相对路径会随工作目录漂移，而 journal 要跨进程读。
+位于仓库顶层（独立于 `bsk/`），实现陪伴小屋 CEP v2 通用能力桥接（`BskCepBridge`）：
+- **零外部/框架耦合**：AST 测试钉死零 `astrbot`、零 `logging`、零 `astrbot_plugin_private_companion`、零 `subprocess` 导入；
+- **启动顺序无关**：`initialize()` 主动探测一次 + 提供 `on_companion_cep_ready(extension_api)` 零轮询就绪钩子 + `terminate()` 幂等注销面板与全部租约；
+- **严格安全红线**：
+  1. 绝不注册 `web.fetch_article` 或任何公网抓取服务提供方；
+  2. `get_status()` 严格同步、零子进程阻塞，脱敏移除本机绝对路径与 Markdown 标记；
+  3. 仅开放 8 项安全运行参数热更新（经 `save_config()` 持久化并支持异常回滚），原子拒绝 10 项高危/路径键；
+  4. 提供 3 项安全运维动作（`probe_status` / `reap_idle` / 带二次确认的 `release_all`）；
+  5. 可选 `activity_lease` 默认 fail-closed，未授权时 O(1) 静默无操作。
 
 ---
 
 ## 5. 关键设计决策
 
-### D1：注册路径选 `@filter.llm_tool`（而非 `context.add_llm_tools`）
+### D1–D5：注册路径、权限门、独立 `evaluate`、会话键与中文错误
 
-- 前者让框架完成 handler 注册与插件实例绑定，单一事实来源，不易写错；
-- 后者需手写 JSON schema，且要自己管 `handler_module_path` 与 `functools.partial` 的实例绑定管线。
-- 代价：工具函数必须在 `main.py`（C2），已由分层设计消化。
-- 8 个主工具的 schema 表达力不够（装饰器路径丢弃 `enum`），由 D8 的覆写管线补齐。
+- **D1**：采用 `@filter.llm_tool` 注册（由框架维护 handler 与 `self` 绑定），再于 `initialize()` 覆写完整 schema 与描述（见 D8）。
+- **D2**：默认 `admin_only=true` + 可选 `allowed_users`，与 AstrBot 原生 `tool_permissions` 取严；纯只读自查（`bsk_session(list/status/browsers)` 与 `bsk_status`）放行非管理员。
+- **D3 / D7**：`bsk_evaluate` 独立成工具、默认关闭（`enable_evaluate=false`）、独立强制管理员（`evaluate_require_admin=true` 排在 `_denied()` 之前，盖过 `admin_only=false` 与白名单）。JS 抛错时 `bsk` 返回 `exit=0` + `ok: false`，必须由 `service.evaluate()` 显式检查 `evaluation.ok`。
+- **D4**：会话键默认 `umo`，可选 `user`（`{umo}#u{sender}`），三级兜底提取。
+- **D5**：全部异常在 `main.py` 收敛成模型可行动的中文提示，绝不向框架抛裸堆栈。
 
-### D2：权限默认仅管理员，且可调（用户要求 #5）
-
-- 插件自己实现 `admin_only`（默认 `true`），读插件配置，可在 AstrBot 插件设置页直接改；
-- 每个工具函数入口统一调用一个 `_guard(event) -> str | None`；
-- 额外支持 `allowed_users`（用户 ID 白名单），便于"只给某个人用"；
-- 同时兼容 AstrBot 原生的 `tool_permissions`（WebUI → 扩展组件）机制，两者取严。
-
-### D3：`evaluate` 单独成工具、默认关闭、强制管理员（原为"不做 evaluate"，v0.1.0 追加）
-
-`evaluate` 能让模型在用户已登录页面执行任意 JS。能力保留但默认关闭，
-且独立成一个工具而不是并进 `bsk_act`，具体决策见 §5 D7。
-
-仍然不做的事：不把它作为 `bsk_act` 的一个 action（那样会绕过独立开关与
-AstrBot 原生的 `tool_permissions`），也不给它任何"自动降级"路径。
-
-### D4：会话键策略
-
-`umo`（每个聊天会话一条）为默认，可选 `user`（每人一条）。键提取做三级兜底：`unified_msg_origin` → `session_id` → `sender_id`。
-
-### D5：错误一律转成"模型能看懂的中文"
-
-工具返回给 LLM 的字符串必须包含下一步该怎么做（例如"会话已过期，已自动重建，请重试"），而不是抛裸异常。
-
-### D6：超时采用「取较大值 + 框架上限钳制」的规则
-
-**规则一句话**：`command_timeout_sec` 是所有 bsk 命令的超时；每个命令的内置值是下限，
-整页截图另有专门的可配置项；最后统一被框架上限钳一次。
+### D6：超时采用「取较大值 + 框架上限钳制」
 
 ```
 最终超时 = min( max(内置下限, command_timeout_sec), 框架上限 - 5s )
 整页截图：内置下限换成 settings.fullpage_timeout_sec（默认 120，范围 30–600）
 ```
 
-- 内置下限 = "这个命令至少需要多久"。例如 `navigate` 必须 大于 bsk 自身的 `--timeout`
-  30s，否则我们会先把它掐掉、而它正要成功返回。
-- 用户配置 = "我愿意等多久"。
-- 取较大值，两者都不被违背。
-- 最后与"框架上限 − 5s"取较小值：保证插件在框架动手之前自己超时（见下方"框架上限"）。
-  框架上限读不到时不钳制 —— 拿不到事实就不该凭猜测缩短用户的等待。
-
 | 命令 | 内置下限 |
 |---|---|
-| status / browsers / session list / console / network | 5s |
-| `session request --help`（能力探测） | 10s |
-| `session request` 的 prepare / claim / cancel / query | 30s（它们不建窗口、不导航，只改 daemon 侧记账） |
-| observe | 15s |
-| session start | 30s |
-| navigate | 45s（必须 > bsk 自身默认 30s） |
-| screenshot 视口 | 30s（固定，不读 fullpage 配置） |
-| screenshot --full-page | `fullpage_timeout_sec`（默认 120s，用户可调 30–600） |
+| `status` / `browsers` / `session list` / `console` / `network` | 5s |
+| `session request --help` / `cooperate --help` | 10s |
+| `observe` | 15s |
+| `cooperate sync` | 20s |
+| `session start` / `session request prepare/claim/cancel` / `screenshot` 视口 | 30s |
+| `navigate` / `open` / `evaluate` | 45s |
+| `video` | 60s |
+| `plan` / `record` / `recipe` / `browser_enhance` | 120s |
+| `screenshot --full-page` | `fullpage_timeout_sec`（默认 120s，可调 30–600s） |
 
-**为什么整页截图单独一项**：它的耗时与其余命令完全不在一个量级（实测 2.9–11.7s，
-其余命令多在 1s 内），塞进 `command_timeout_sec`（上界 110s）既不够用、又会让用户
-为了截图把"所有命令的超时"一起拉长。独立一项可以只调它。视口截图刻意不读这一项：
-实测只要 0.12s，跟着变成 120s 属于误伤。
+框架上限读取自 `agent_runner.config.misc.tool_call_timeout`（默认 120s），自动留 5s 余量以确保超时时由插件返回中文提示。实测长页面整页截图仅 ~11s，默认配置已有约 10 倍余量。
 
-为什么不做更复杂的规则（例如"快命令取 min、慢命令取 max"）：本插件的使用者是
-编程新手，配置项的行为必须能用一句话说清。复杂规则会带来解释成本和"为什么调了没用"
-的困惑 —— 而这正是改进前的老问题。
+### D8：13 个静态工具族的覆写管线
 
-#### 框架上限（`tool_call_timeout`）与钳制
+在 `initialize()` 中执行 `_apply_tool_schemas()`：
+1. 先过纯标准库 `_schema_is_sane()` 预检（拦截非法类型、`integer`、空 `properties` 及嵌套结构错误，避免污染全机器人每条普通消息）；
+2. 将 `bsk/tools.py` 的 `TOOL_SCHEMAS` 深拷贝覆写至 `tool.parameters`，同时将 `TOOL_DESCRIPTIONS` 覆写至 `tool.description`；
+3. 回读校验 `action.enum` 确认写入成功；
+4. 所有现代工具 handler 统一采用 `(self, event, **kwargs)` 签名，由 `bsk/tools.py` 纯函数做统一归一化与逐 action 校验；
+5. **`bsk_inspect` 升级为异步生成器**：对非 `screenshot` 动作单次 `yield await self._dispatch(...)`，对 `screenshot` 且 `send_to_user=true` 时先 `yield event.image_result(payload.path)` 再 `yield` 文本摘要。
 
-AstrBot 的 `tool_call_timeout` 默认 120 秒（源码 `core/agent/run_context.py:19` 与
-`core/config/agent_runner.py:33`；本机配置文件实测值也是 120），可调项为
-`agent_runner.config.misc.tool_call_timeout`。到点后框架抛
-`tool <name> execution timeout after N seconds.`（`astr_agent_tool_exec.py:691-726`）。
-**插件能读到它**：`Context.get_config()`（`core/star/context.py:597`）→
-`bsk.config.read_framework_tool_timeout`（鸭子类型下探，任何异常都降级成 None）。
+### D9：分层工具开关与实测开销
 
-**钳制的理由**：插件的全页截图预算与框架默认上限都是 120 秒。若不钳制，用户看到的
-会是框架抛的英文 `execution timeout`，而不是插件精心写的中文提示，并且"会话可能
-留下未完成状态"这件事被完全掩盖。钳制后（默认组合 → 115 秒）超时由插件先报出来。
-安全余量 5 秒的理由：框架从它开始等的那一刻计时，而 bsk 返回后我们还要校验截图、
-渲染中文、序列化结果、交给框架发图片 —— 这些都在同一个窗口里，留余量才不会正好撞边界。
-
-⚠️ 不要把这个钳制说成"必须两处一起调大才能用全页截图"。实测数据（见 §6.2）：
-长页面全页截图 11.72 / 11.11 / 10.91 秒，短页面 2.91 秒，距 120 秒上限约 1/10。
-默认配置下整页截图就能用，什么都不用改。只有极慢的页面/网络才需要同时放宽两处，
-且顺序是"先调大框架、重启，再调大插件"——否则只调插件不会更久（会被钳住）。
-这一点必须写进 README 的已知限制里，否则用户要么白改配置，要么以为插件有 bug。
-
-### D7：`evaluate` —— 独立工具、默认关闭、强制管理员盖过 `admin_only`
-
-`bsk evaluate` 在用户已登录的页面里执行任意 JavaScript。这是 bsk 最强的
-能力（读 DOM、改页面、带 cookie 调 `fetch`），但它的风险不是 click/fill
-的"更强版本"，而是另一种性质的东西：
-
-| | click / fill / press | evaluate |
-|---|---|---|
-| 用户能否看见 | 能，动作显示在浏览器窗口里 | 不能，脚本静默运行 |
-| 能读到什么 | 页面上显示的内容 | 页面上一切（含 token、隐藏字段、localStorage） |
-| 能发请求吗 | 只能通过点按钮触发 | 可以直接 `fetch`，带登录态 |
-| 人工兜底 | 页面的 confirm 弹窗会拦住 | 弹窗被自动确认（实测 `handled: "accepted"`） |
-
-因此有三个决策，每个都对应上表的一行：
-
-**为什么单独成工具（而不是 `bsk_act` 的一个 action）**
-
-1. 才能被单独禁用。动作混在一个工具里，用户就没法"保留点击、禁掉执行脚本"
-   —— 只能整块开或整块关，等于逼用户在做不到精细控制时干脆全开。
-2. 才能被 AstrBot 原生的 `tool_permissions` 单独控制（WebUI → 扩展 → 组件）。
-   框架那一层是按工具名授权的；`evaluate` 藏在 `bsk_act` 里就自动继承了
-   `bsk_act` 的授权，管理员在框架侧无法把它单独摘出去。
-3. 权限判定顺序才能不同。`bsk_act` 走 `_denied()`；`evaluate` 要在它之前
-   多插两道判（见下）。
-
-**为什么默认关闭（`enable_evaluate=false`）**
-
-- 升级不该凭空多出高危能力。用户装 0.1.0 时心里那笔账是"机器人能点页面"；
-  如果新版本默认把"在你邮箱里跑任意脚本"一起打开，那是在用户不知情的情况下
-  扩大了授权。新增高危能力必须显式开启，这个默认值本身就是一道同意。
-- 它也不复用 `enabled` 总开关，理由同上：总开关的语义是"插件是否工作"，
-  不是"是否开放最高危能力"，两者混在一起会让用户为了关掉一个能力而停掉整个插件。
-
-**为什么"强制管理员"要盖过 `admin_only=false`（本决策的重点）**
-
-`admin_only=false` 的语义是"我愿意把看得见的浏览器操作开放给其他人"
-（群里的人点按钮、填表单，用户全程能在窗口里看着）。而执行脚本是静默的。
-如果让这个粗粒度的宽松开关顺手把最高危能力一起放开，就产生了一条极难察觉的
-权限放大路径：管理员只想"让群里的人也能查网页"，结果同时交出了
-"在已登录页面里跑任意脚本"。
-
-所以实现上 `_evaluate_denied()` 的判定是有序的三道（顺序即设计）：
-
-```
-1. enabled            — 总开关
-2. enable_evaluate    — 独立开关（默认关闭）
-3. evaluate_require_admin + is_admin  ← 这一步必须在 _denied() 之前
-4. _denied()          — admin_only / allowed_users 等既有规则
-```
-
-第 3 步放在第 4 步之前、而不是把两者写进同一个条件表达式，是为了让
-"`admin_only=false` 不能绕过它"成为结构性保证而不是巧合：
-`_denied()` 里那条 `if self.settings.admin_only and not is_admin` 根本没机会执行。
-`allowed_users` 白名单同理 —— 它对别的工具是"准入"，对 evaluate 不是。
-
-放开需要两次独立决定：既要 `enable_evaluate=true`，又要
-`evaluate_require_admin=false`。这个"摩擦力是特性"的设计已在
-`tests/verify_evaluate_gate.py` 里按分支钉死（分支 2、2b 是核心用例）。
-
-**超时**：`TIMEOUT_EVALUATE = 45s`，遵守 D6 的单一规则。必须大于 bsk 自身的
-`--timeout`（默认 30s，实测帮助文本），否则我们会先把它掐掉 —— 与
-`navigate` 同一条理由。我们不给 bsk 传 `--timeout`，好让"bsk 内部超时"
-与"外层兜底超时"保持明确的先后关系。
-
-**实现上最容易错的一点（已用测试钉死）**
-
-JS 抛异常时 bsk 的退出码仍然是 0，失败只体现在返回 JSON 的 `ok: false` 里。
-`SessionManager.execute` 是按退出码判成败的（对 bsk 其它命令都正确），
-所以这一步必须在 `service.evaluate()` 里自己做：
-
-```python
-evaluation = EvaluateResult.from_json(result.data)
-if not evaluation.ok:           # ← 不能省
-    raise BskError(..., code="evaluate_js_error")
-```
-
-只信退出码的后果是"把失败当成功"，然后拿一个不存在的值去回答用户 ——
-而模型不会知道自己错了。实测三种形态（全部 `exit=0`）：
-`throw new Error('boom')`、`ReferenceError`、`SyntaxError`。
-
-其它实测约束（写进代码注释与 `bsk/models.py`）：
-
-- `EXPRESSION` 是位置参数；
-- 求值成 `undefined` / `null` 时 `value` 字段整个消失（要用 `has_value`
-  区分"没有值"和"值是 null"）；
-- 没有弹窗时 `dialogs` 字段整个消失；
-- 返回值可以是任意大的 JSON（实测 2000 元素数组 = 32947 字符），
-  必须截断 —— 复用 `max_page_chars`，不新增配置项。
-
-### D8：8 个主工具的注册管线 —— 装饰器注册 + `initialize()` 里覆写 `parameters`
-
-**结论（一句话）**：用 `@filter.llm_tool` 让框架完成 handler 注册与实例绑定，
-然后在 `initialize()` 里把已注册工具的 `parameters` **整体替换**成 `bsk/tools.py`
-里的完整 schema。
-
-**为什么不能只用纯装饰器**（路径甲）：装饰器从 docstring 的 `Args:` 段生成 schema，
-那条路径**支持的 `type` 只有 5 种，且会丢弃 `enum`**。而本插件的 8 个工具全靠
-`action` 的枚举告诉模型有哪些动作可选 —— `bsk_debug` 的 `action` 更是有
-24 个取值。丢掉 `enum` 等于把「57 个 action 的多动作工具」降级成「参数含义不明的
-单个函数」，这次移植的核心价值就没了。
-
-**为什么不用手工 `add_func` + 手工注册 handler**（路径乙）：那要自己接
-`star_handlers_registry` 与 `functools.partial` 的实例绑定管线，脆弱且易错；
-路径甲已经把这段（框架内部、有版本风险的部分）交给框架自己维护了。
-
-**为什么覆写必须发生在 `initialize()` 里**（本决策最容易做错的一点）：
-
-1. **插件重载会把 `FuncTool` 整个重建。** AstrBot 重载插件时会先把该插件的模块从
-   `sys.modules` 里清掉（`star_manager._purge_modules`），再 `__import__` 重新执行
-   `main.py` —— 于是装饰器**再跑一遍**，而 `llm_tools.add_func` 内部是
-   `self.remove_func(name)` 之后 `spec_to_func(...)` 追加一个**全新的 `FuncTool`**，
-   它的 `parameters` 来自 docstring。**任何在模块级（import 期）写下的补丁都会随旧对象一起被丢掉。**
-   而 `initialize()` 是每次加载都会执行的那个点，写在这里才覆盖得住。
-2. **`initialize()` 早于任何一次 `get_full_tool_set()`。** `_PermissionGuardedTool`
-   在构造时对 `parameters` 做的是**快照**（`parameters=getattr(tool, "parameters", {})`），
-   不是实时视图；晚于它覆写就没有意义了。
-3. **覆写是幂等的**：每次都是整体替换而非追加，重复 `initialize()` 不会累积。
-
-**覆写前必须先过一道 schema 合法性预检**（`_schema_is_sane`）。原因是实测出来的：
-`tool.parameters = {...}` 这个赋值**不触发** pydantic 校验（校验器是
-`model_validator(mode="after")`，只在构造 `FunctionTool(...)` 时跑）。非法 schema 要到
-**下一次** `get_full_tool_set()` 构造 `FunctionTool(...)` 时才炸，而那条路径被
-`internal.py` 兜住、往聊天里发一句 "Error occurred while processing agent request: ..."
-—— 也就是说**一条 schema 笔误会让机器人对每条普通消息都报错**，远不止影响浏览器工具。
-所以不合法就跳过该工具的覆写、保留 docstring 推出的基础 schema（那个永远合法）并告警：
-代价是那个工具少了 action 枚举，远比整个机器人每条消息都报错轻。**刻意不引入
-`jsonschema` 依赖** —— 本插件要求纯标准库。
-
-**handler 签名契约**：8 个新工具一律写成
-
-```python
-@filter.llm_tool("bsk_session")
-async def bsk_session(self, event: AstrMessageEvent, **kwargs):
-    return await self._dispatch("bsk_session", event, kwargs)
-```
-
-即只声明 `event` + `**kwargs`。框架的调用方式是 `handler(event, *args, **kwargs)`
-（`astr_agent_tool_exec.py:763`），其余参数按**形参名**注入；若模型传了签名里没有的
-参数会 `TypeError`，框架随即抛 `Tool handler parameter mismatch`。用 `**kwargs`
-接住全部参数，多传的不会导致调用失败 —— 这与 DSH 的「implicit open object root」
-同构，真正的校验由 `bsk/tools.py` 的纯函数做（§3.1）。
-
-**docstring 的作用被降低但没有消失**：覆写之后 `Args:` 段不再是 schema 来源，
-但 `docstring.description`（`Args:` 之前的部分）仍是工具的初始描述，也是覆写失败时
-模型唯一能看到的说明 —— 所以每个 docstring 里仍写清 action 取值，并控制在 300 字符
-以内（token 成本）。
-
-**旧 8 个工具不走这条管线**，它们就是普通的装饰器工具，schema 由 docstring 生成，
-与 0.1.x 完全一致。它们由配置项 `legacy_tools` 与 `legacy_fringe_tools` 两级控制（§5 D9）。
-
-### D9：旧工具的两级开关（`legacy_tools` / `legacy_fringe_tools`）—— 用运行期 `active` 而非框架的停用 API
-
-8 个主工具落地后，16 个工具并存会降低模型的选择准确率，同时 8 个旧工具的说明是
-**每一轮对话都要付的固定开销**。所以给旧工具两级开关，让用户自己决定带不带兼容层跑：
-
-| 配置 | 默认 | 管什么 | 停用后剩下 |
-|---|---|---|---|
-| `legacy_tools` | `true` | 全部 8 个旧工具 | 8 个主工具（`bsk_debug` 按需加载时是 7 个）+ `bsk_evaluate` |
-| `legacy_fringe_tools` | `false` | 其中"有等价新工具"的 3 个：`bsk_open` / `bsk_read` / `bsk_act` | 常用的 4 个继续注册 |
-
-**为什么 `legacy_tools` 默认必须是 `true`**：AstrBot 的插件配置是 merge 语义（缺失键插默认值、
-已有的非 `None` 值原样保留）且加载时立即写盘。默认 `true` → 老用户升级后一切照旧；
-默认 `false` → 等于**静默关掉** 7 个旧工具（`bsk_evaluate` 除外），正在用旧写法的提示词会毫无预兆地发现工具"没了"。
-
-**为什么 `legacy_fringe_tools` 默认是 `false`**：这是本次升级唯一会让老用户感知到的默认变化，
-之所以敢默认关，是因为那 3 个都有等价的新工具（`bsk_open` → `bsk_page` + `bsk_inspect`、
-`bsk_read` → `bsk_inspect`、`bsk_act` → `bsk_interact`），关掉不减能力；而常用的 4 个
-要么新工具做不到（`bsk_screenshot` 会真的发图片、能整页截图），要么是诊断入口
-（`bsk_status`、`bsk_logs`），所以留在 `legacy_tools` 这一级。两个开关都开时才是"全兼容"形态。
-
-**为什么直接设 `tool.active = False`，而不是调框架的 `deactivate_llm_tool_async`**：
-后者会把这个名字写进**持久化**的 `inactivated_llm_tools`（全局 SharedPreferences）。
-用户只是临时关掉 `legacy_tools` 试试，却会在全局配置里留下永久痕迹，**卸载插件也带不走**
-—— 下次装回来那 8 个工具还是关着的。直接设 `active` 只影响本次进程，随插件重载自然恢复。
-
-**两个已知边界**（`_conf_schema.json` 的 hint 里已如实写明）：
-
-1. 用户若在 AstrBot WebUI 的「扩展 → 组件」里手动关过某个旧工具，
-   `star_manager` 每次加载都会重算 `ft.active = not plugin_disabled and ft.name not in inactivated_llm_tools`
-   —— 那一步在 `_deactivate_legacy_tools()` **之后**跑，所以框架侧的关闭状态始终优先；
-2. 只在插件加载时执行一次，改配置需要重新加载插件。
-
-**`bsk_evaluate` 不在停用范围内**（`LEGACY_TOOL_NAMES` 里有它，但循环中显式跳过）：
-它是**独立的高危开关**，由 `enable_evaluate` 控制（§5 D7）。把它绑到 `legacy_tools`
-上会让用户误以为"关掉旧工具"就等于"关掉执行脚本"，而实际上它归另一项管。
-
-**量化收益**（实测，本机 AstrBot 4.28.1，把这 12~16 个工具按 `ToolSet` 序列化成 provider
-真正收到的那份 JSON，取 `len(json.dumps(..., ensure_ascii=False))`；三种 provider 格式分别计）：
-
-| 配置 | 注册的工具数 | Google | Anthropic | OpenAI |
+| 配置 | 静态激活数 | Google | Anthropic | OpenAI |
 |---|---|---|---|---|
-| 本仓库 `10dd1f7`（本次改造前：6 主 + 8 旧，`bsk_inspect` 含 24 个调试参数） | 14 | 18914 | 19097 | 19417 |
-| `legacy_tools=true` + `legacy_fringe_tools=true` + `lazy_debug_tool=false` | 16 | 20178 | 20365 | 20749 |
-| `legacy_tools=true` + `legacy_fringe_tools=true` | 15 | 15241 | 15426 | 15778 |
-| **默认**（`legacy_tools=true`、fringe 关、调试按需加载） | **12** | **13300** | **13413** | **13717** |
-| `lazy_debug_tool=false`（`bsk_debug` 一直注册） | 13 | 18237 | 18352 | 18688 |
-| `legacy_tools=false` | 8 | 11669 | 11674 | 11914 |
+| 全部打开（13 静态 + 8 旧） | 21 | 34673 | 34870 | 35414 |
+| `legacy_tools=true` + `legacy_fringe_tools=true`（10 核心 + 8 旧） | 18 | 31214 | 31405 | 31853 |
+| **默认**（`legacy_tools=true`、fringe 关、3 选配关） | **15** | **29273** | **29392** | **29792** |
+| **推荐精简**（`legacy_tools=false`，10 核心 + `bsk_evaluate`，零能力损失） | **11** | **27642** | **27653** | **27989** |
+| 精简 + 3 选配全开（13 静态 + `bsk_evaluate`） | 14 | 31101 | 31118 | 31550 |
 
-几个能直接读出来的结论：
-
-- **默认比改造前省 5614 / 5684 / 5700 字符（约 29%）**；
-- **关掉 `legacy_tools` 相对默认再省 1631 / 1739 / 1803 字符**，而不是省下"8 个旧工具"的
-  全部开销 —— 因为默认状态下 fringe 那 3 个本来就没注册；「8 个旧工具全开」与「全关」之间的
-  差额是 3572 / 3752 / 3864 字符（`_conf_schema.json` 的 hint 里写的"约 3600 字符"是这个口径）；
-- **打开 `legacy_fringe_tools` 多付 1941 / 2013 / 2061 字符**（hint 里写的"约 1900"）；
-- **关掉 `lazy_debug_tool` 多付 4937 / 4939 / 4971 字符**（hint 里写的"约 5000"）。
-
-注意 `legacy_tools=false` 后仍是 **8 个而不是 7 个**：多出来的那个正是
-不受本项影响的 `bsk_evaluate`。
+- 停用未开启的旧工具与选配工具直接修改运行期 `tool.active = False`（不调用框架持久化停用 API，避免污染全局 SharedPreferences）；
+- 自 v0.4.0 起 `legacy_tools=false` 彻底零能力损失（诊断与发图均已合入核心工具）。
 
 ### D10：与 DSH（`dsh-plugin-browserskill`）的有意差异
 
-8 个主工具的目标是"使用体验等价"，但**不是逐字节复刻**。下面每一条差异都是
-有意为之，理由写在第三列 —— 不是没做完。
-
 | 项 | DSH | 本插件 | 理由 |
 |---|---|---|---|
-| `request_id` / 可恢复启动 | 支持（模型可传的参数） | **支持**（插件驱动，模型看不到这个参数） | 语义已实测确认（`session request` 的 prepare 预约 / claim 认领 / cancel 关闭 / 未预约令牌返回 `unknown`）。本插件把它做成插件内部机制而不是工具参数：令牌由插件生成、**写前落盘**、启动后认领，只由 `enable_request_id` 控制。理由见 §5 D12 下方 —— 令牌一旦由模型填，恢复路径的正确性就取决于模型是否填对值，而它只在启动失败这条罕见路径上起作用 |
-| `current` 会话回退 | `stop` 后回退到最近的 active 会话 | **不回退** | 有意分歧。自动回退意味着"关掉 A 之后，下一个操作打在 B 上"，而 B 是用户可能没意识到还开着的会话。不回退会让模型明确地重新 `start`，代价是一次多余调用，换来的是不会误操作另一个会话 |
-| 会话状态机 | `starting` / `active` / `cleanup` 三态 | 只有 `owns()` | 未实现"半途失败的 start"清理。AstrBot 侧没有对应的生命周期事件可挂；会话泄漏由 journal + `recover_orphans()` 在下次启动时兜底（§4.3 与 §6.1），启动超时留下的孤儿窗口另由可恢复启动的令牌路径兜底（§5 D12） |
-| SSE 实时观察 / 侧边栏 UI / 缩略图 | 有 | **无** | 展示层能力。AstrBot 没有 DSH 的 `webServer` 路由 seam 与客户端插件体系，无承载之处 |
-| `lazyTools`（大工具按需注册） | 有（skill 调用后注册） | **静态注册 + 延迟索引兼容**（v0.3.3 起 `bsk_debug` 静态注册，`bsk_load_tools` 转为只读引导） | v0.3.0–v0.3.2 曾靠 `bsk_load_tools` 改写当轮 `ProviderRequest.func_tool`，但会击穿大模型 KV 前缀缓存且不兼容 AstrBot 4.30+ `deferred_tool_search`；v0.3.3 起改为静态确定性注册，延迟发现交给宿主框架（§5 D11） |
-| `bsk_evaluate` | **不暴露** | **保留**（独立开关 + 强制管理员） | 本插件**超出** DSH 的部分。这是 0.1.x 的既有功能，且风险已由 `enable_evaluate` + `evaluate_require_admin` 两道独立闸单独门控（§5 D7）。移除它等于回退既有能力 |
-| `bsk_screenshot` 的 `full_page` | 未暴露 | **保留** | 同上，既有功能，且严格更强（能截整个长页面）。注意新工具的 `screenshot` 是 DSH 语义，没有整页能力 |
-| 新 `screenshot` 是否把图片发给用户 | 会发 | **不发**（只回文字） | 新 handler 返回 `str`，不是 async generator，拿不到 `yield event.image_result(...)` 那条路。这是本次改造里**唯一的功能回退点**，因此旧工具 `bsk_screenshot` 必须保留 |
+| `request_id` / 可恢复启动 | 模型可传参数 | **插件内部驱动**（`enable_request_id`） | 恢复路径的正确性不应依赖模型记忆一次性令牌（见 D12） |
+| `current` 会话回退 | `stop` 后回退到最近 active 会话 | **不回退** | 防止关掉 A 后误操作用户未意识到的会话 B |
+| SSE 实时侧边栏 UI | 有 | **由可选 CEP v2 能力面板替代部分运维视图** | AstrBot 无 DSH 原生侧边栏路由，通过 `cep_bridge.py` 零侵入挂载陪伴小屋面板 |
+| `lazyTools` 轮中加载 | 动态注册 | **100% 启动期静态确定性注册** | 零轮中 `func_tool` 修改，保护 LLM KV 前缀缓存并兼容 AstrBot `deferred_tool_search`（见 D11） |
+| `bsk_evaluate` | 不暴露 | **独立保留**（双闸门控） | 兼容既有能力，风险由 `enable_evaluate` + `evaluate_require_admin` 严格隔离 |
+| 截图发图与整页截图 | 仅常规发图 | **`bsk_inspect(screenshot)` 支持 `full_page` + `send_to_user`** | v0.4.0 彻底消除早期的功能回退点 |
 
-**反向说明（本插件比 DSH 弱、且短期内不打算补的）**：上面第 3 行属于功能性缺口；
-第 4 行属于展示层缺口，**不影响工具功能的等价性**。
+### D11：启动期静态确定性注册与 KV-Cache 保护（v0.3.3+ 延续至 v0.5.0）
 
-### D11：`bsk_debug` 的静态确定性注册与 KV-Cache 保护（v0.3.3 演进）
+- 全部 13 个静态工具族 + 8 个旧工具的 `active` 状态在 `initialize()` 一次性静态决定，对话运行期**零 `req.func_tool.add_tool/remove_tool`**（由 `tests/test_kv_cache_static_tools.py` AST 守卫锁死）；
+- `bsk_debug` 保持静态激活，在 AstrBot `tool_schema_mode="deferred_tool_search"` 下原生落入冻结延迟索引池（线协议前缀 0 额外开销），常规模式下整段会话前缀字节稳定可缓存；
+- `bsk_load_tools` 保持纯只读引导入口；`bsk_video`/`bsk_record`/`bsk_recipe` 同样在启动期按配置静态开关。
 
-在 v0.3.0–v0.3.2 中，`lazy_debug_tool=true` 曾把 `bsk_debug` 在启动期置为 `active=False`，
-并由 `bsk_load_tools` 在工具轮中途执行 `req.func_tool.add_tool(tool)` 临时插入。实测发现该机制存在两项架构缺陷：
-
-1. **破坏大模型 KV / 前缀缓存**：在多步工具循环中途修改 `req.func_tool` 会直接改变发给 LLM 的顶层
-   `tools` 数组，导致整段长对话的系统提示词、工具列表与历史消息缓存当场失效，重算成本远超静态保留一个工具的开销；
-2. **与 AstrBot `deferred_tool_search` 不兼容**：AstrBot 4.30+ 的延迟工具模式在轮前冻结
-   `DeferredToolSession`（仅索引 `active=True` 的工具），`active=False` 会把 `bsk_debug` 彻底排除在
-   `astrbot_tool_search` / `astrbot_invoke_tool` 之外，且轮中改写 `req.func_tool` 不会更新已冻结的会话索引。
-
-自 **v0.3.3** 起改为**静态确定性注册**：
-
-- `initialize()` 始终保持 `bsk_debug` 静态注册（`active=True`），不再停用它；
-- 在 AstrBot `tool_schema_mode="deferred_tool_search"` 模式下，`bsk_debug` 静态归属延迟索引池，
-  平时在 wire `tools` 前缀中占 **0 字节**，模型通过 `astrbot_tool_search` / `astrbot_invoke_tool` 按需发现与调用，
-  全程零 `tools` 前缀变更；
-- 在常规模式下，`bsk_debug` 自首轮起静态存在，整段会话 `tools` 前缀保持字节稳定可缓存；
-- `bsk_load_tools` 保留为纯只读引导入口（绝不触碰 `req.func_tool`），调用时返回适配当前模式的 `bsk_debug` 用法说明；
-- `lazy_debug_tool` 保留在配置 schema 中以维持向后兼容。
-
-### D12：可恢复启动（`enable_request_id`）—— 写前落盘的一次性令牌
-
-**要修的缺陷**（实测确认）：`session start` 超时会让窗口成为永久孤儿。
-
-```
-fresh = await self._start(...)     # ← 超时在这里抛异常
-self._journal_add(fresh)           # ← 永远执行不到
-```
-
-窗口可能已经开出来了，但调用方拿不到 `session_id`，于是 journal 里没有任何记录，
-`recover_orphans()` 也够不着它 —— 桌面上留下一个既关不掉、也清理不掉的浏览器窗口
-（重启 AstrBot 同样带不走，因为插件自己都不知道它存在）。
-
-**对策**：把"先启动、后落盘"倒过来。核心不变式是「**绝不带着 `--request-id` 发出 start，
-却没有持久化的令牌**」—— 令牌是 start 回执丢失后唯一能把窗口找回来的东西，落盘晚一步就等于没落：
+### D12：可恢复启动（`enable_request_id`）
 
 ```
 写前落盘令牌 → session request <令牌> --prepare → session start --request-id <令牌> → --claim
 ```
 
-任一步失败时的裁决（`bsk/session.py` 的 `_restart`）：
+核心不变式：**绝不带着 `--request-id` 发出 `start` 却没有持久化的令牌**。`start` 或 `--claim` 异常时凭令牌 `--cancel`，未确认关闭前保留台账记录供下次启动 `recover_orphans()` 兜底。
 
-| 失败点 | 处理 | 理由 |
-|---|---|---|
-| 令牌写不进 journal | 不带令牌走普通启动（= 旧行为），并记 `request_write_ahead_failed` | 拒绝启动会让"数据目录不可写"这种环境问题把整个浏览器功能瘫痪；要守的不变式是"带了令牌就必须落了盘"，既然没落盘就不带 |
-| `--prepare` 失败 | `--cancel` + 清记录 + 抛错 | 还没发 start，窗口一定不存在（实测 `--prepare` 返回 `session: null`） |
-| `start` 抛异常（含 `CancelledError`） | 凭令牌 `--cancel`；确认窗口不在才清记录，没确认就**保留**记录留给下次启动重试 | 此刻 start 的结果**未知**，可能什么都没建、也可能窗口已开而回执丢了 |
-| `--claim` 失败 | 凭令牌 `--cancel`，记录同样只在确认后清理 | 落盘发生在 claim **之前**，所以此刻 journal 里已经有带 `session_id` 的记录，即便取消没被确认，v1 的 journal 兜底路径仍覆盖得住这个窗口 |
+### D13：0.7.1 选配静态扩展与路径沙箱治理（v0.4.0 新增）
 
-**实测确认的 `bsk session request` 语义**（本机 bsk 0.3.2，真实 daemon）：
-`session request <令牌> --help` → exit 0 且输出含 `--prepare`；`--prepare` →
-`{"state": "prepared", "session": null}` 且**不开窗口**；未 prepare 过的令牌查询 →
-`{"state": "unknown"}`，exit 0；`--cancel` → `{"state": "closed", "cleanup_error": null}`；
-对不存在的令牌 `--claim` → exit 1 + `code="not_found"`。
+- `bsk_video`、`bsk_record`、`bsk_recipe` 均作为独立静态工具注册，默认在 `initialize()` 置 `active=False` 以免污染日常工具上下文；
+- 所有涉及本机文件读写的能力（`upload` / `download` / `save_full` / `view` / `video` / `record`）强制通过 `bsk/sandbox.py` 真实路径归一化包含校验，绝不信任模型传入的任意路径。
 
-**代价**：每次建立新会话多两条命令（prepare + claim），实测约多花 80 毫秒，只在新会话
-建立时产生一次。`enable_request_id=false` 完全回到旧行为 —— 它是排查用的回退开关。
+### D14：陪伴小屋 CEP v2 顶层桥接（v0.5.0 新增）
+
+- 刻意将 `cep_bridge.py` 置于仓库顶层而非 `bsk/` 内，保持 `bsk/` 纯浏览器领域边界洁净；
+- 全部跨插件协议走纯字典 + 鸭子类型 `extension_api`，保持独立双许可 `MIT OR AGPL-3.0-or-later` 零传染；
+- 快捷设置白名单仅限 8 项安全运行参数，并支持内存回滚，确保 `save_config()` 失败时不产生脏状态。
 
 ---
 
 ## 6. 测试策略
 
-分四层 + 专项验证。前两层不需要任何外部依赖，后两层需要真实环境。
+分四层 + 专项验证脚本。前两层与专项静态核验无需浏览器。
 
 | 层 | 范围 | AstrBot | 浏览器 | 脚本 |
 |---|---|---|---|---|
-| L1 单元测试 | `bsk/*` 纯逻辑：错误映射、VOM 解析、配置校验、截图魔数、会话状态机、协作控制协议、框架超时读取与钳制、Windows 无黑框与异步探测、8 个主工具的 action 枚举与逐 action 参数校验 | ❌ | ❌ | `tests/test_*.py`（891 个用例，`unittest` 口径） |
-| L2 契约测试 | `main.py` 能被真实 AstrBot import、16 个工具注册成功、docstring schema 正确、硬约束（无 `__del__` 等）满足 | ✅ | ❌ | `verify_astrbot_contract.py` |
-| L3 服务层集成 | 真实调用 bsk：开→导航→读→截图→关，含并发与会话过期自动重建 | ✅ | ✅ | `verify_integration.py` |
-| L4 工具层端到端 | 直接 await `main.py` 里的工具函数，验证权限门、参数校验、异步生成器行为、异常包装 | ✅ | ✅ | `verify_tools_e2e.py`（6 个旧工具：`bsk_open/read/act/screenshot/close/status`）、`verify_logs_tool.py`（`bsk_logs`）、`verify_evaluate_gate.py`（`bsk_evaluate` 的权限三分支）、`verify_new_tools_real.py`（8 个新工具、57 个 action） |
+| L1 单元测试 | `bsk/*` 与 `cep_bridge.py` 纯逻辑：错误映射（129 项）、VOM v1/v2/diff 解析、27 项配置校验、截图魔数、会话状态机与可恢复启动、协作控制协议、路径沙箱、版本体检与前台托管、13 工具族 / 94 action 校验、KV 缓存 AST 守卫、logger 注入 AST 守卫、CEP v2 桥接安全与生命周期 | ❌ | ❌ | `tests/test_*.py`（**934 个用例**，`unittest` / `pytest` 口径） |
+| L2 契约测试 | 真实 AstrBot 环境 import `main.py`、21 个工具注册成功、docstring/schema 合法、硬约束满足 | ✅ | ❌ | `tests/verify_astrbot_contract.py` |
+| L3 服务层集成 | 真实调用 `bsk`：开→导航→读→截图→关，含并发与会话重建 | ✅ | ✅ | `tests/verify_integration.py` |
+| L4 工具层端到端 | 直接 await `main.py` 工具函数，验证权限门、参数校验、异步发图生成器与异常包装 | ✅ | ✅ | `verify_tools_e2e.py`、`verify_logs_tool.py`、`verify_evaluate_gate.py`、`verify_new_tools_real.py` |
 
-**为什么必须有 L4**：L2 只证明工具"注册成功"，L3 只走到服务层。工具函数内部那层
-（URL 校验、权限判定、`bsk_screenshot` 的 async generator、异常是否被吞掉）
-只有 L4 能覆盖 —— 而那正是最容易出 bug、且出错时用户直接看到堆栈的地方。
+核心离线专项核验脚本（发布前必跑）：
+- `tests/verify_config_consistency.py`：27 项 `_conf_schema.json` 与 `bsk/config.py` 默认值一致性校验；
+- `tests/verify_legacy_groups.py`：核心静态工具 × `legacy_tools` × `legacy_fringe_tools` 四组合真实注册数（18 / 15 / 11 / 11）与 `bsk_debug`/`bsk_evaluate` 静态注册不变式（37 项）；
+- `tests/verify_compliance.py`：法律/商标/许可/安全红线核验（26 项）；
+- `tests/verify_release_ready.py`：元数据、架构约束、打包体积（< 4MB、单文件 < 1MB）、工作区卫生与面向用户文案无 Markdown 标记（38 项）；
+- `tests/verify_privacy.py`：隐私与凭据扫描（含 `--selftest` 自检）。
 
-专项验证（各自针对一类"单元测试覆盖不到"的风险）：
-
-| 脚本 | 针对的风险 | 需要浏览器 |
-|---|---|---|
-| `verify_tool_execution_chain.py` | 走 AstrBot 真实工具执行器（`call_local_llm_tool` + partial 绑定 + async generator 消费），而非直接调函数 | ✅ |
-| `verify_restart_real.py` | 跨进程验证"强杀后重启自愈"，含他人会话干扰项 | ✅ |
-| `verify_recover_real.py` | journal 恢复逻辑对真实 daemon 的行为（含碰撞防护） | ✅ |
-| `verify_journal_safety.py` | 碰撞防护：id 相同但窗口号不同时一条 stop 都不发 | ❌ |
-| `verify_browser_ambiguity.py` | 多浏览器歧义：1 个免配置 / ≥2 报错 / 已配置尊重配置 | ❌ |
-| `verify_config_pipeline.py` | 配置从文件 → `AstrBotConfig` → `Settings` → 实际 bsk 命令行参数的完整贯通 | ❌ |
-| `verify_config_type.py` / `verify_config_consistency.py` | 配置来源形态（dict vs `AstrBotConfig` 对象）、schema 与代码默认值一致 | ❌ |
-| `verify_evaluate_gate.py` | `bsk_evaluate` 的权限门三分支（独立开关 / 强制管理员盖过 `admin_only` 与白名单 / 放行），用假 event + 假 service，不执行任何 JS | ❌ |
-| `verify_install.py` | 从已提交文件导出干净副本并加载，验证"别人拿到仓库能用" | ❌ |
-| `verify_discovery.py` | AstrBot 自己的插件发现函数能否找到本插件 | ❌ |
-| `verify_failure_ux.py` | 环境未就绪时的提示质量（不能是 Python 堆栈） | ❌ |
-| `verify_stop_timing_real.py` | `session stop` 真实耗时（为超时预算提供数据依据） | ✅ |
-| `verify_wait_navigation_real.py` | 新增暴露的 `wait_for_navigation` 动作真实可用且只读 | ✅ |
-| `verify_lazy_debug_real.py` | `bsk_debug` 静态注册与 `bsk_load_tools` 只读引导链路：默认即注册、调用 `bsk_load_tools` 零 `req.func_tool` 变更、`lazy_debug_tool` 双值保持一致、不改全局状态 | ✅ |
-| `verify_legacy_groups.py` | `legacy_tools` × `legacy_fringe_tools` 四种组合的真实注册数（16 / 13 / 9 / 9）、`bsk_evaluate` 与 `bsk_debug` 始终静态注册、`lazy_debug_tool` 双值注册数一致 | ❌ |
-| `verify_release_ready.py` | 发布前自检（37 项）：元数据、合规红线、架构约束、工作区卫生 | ❌ |
-
-logger 注入与数据落盘位置这两条改动另有专门的单元测试，见 §6.3。
-
-运行方式（用 AstrBot 自带解释器，因为插件就跑在它上面）：
+运行方式（仓库根目录）：
 
 ```powershell
-$py = "D:\AstrBot\backend\python\python.exe"
-cd <插件目录>                                 # 即本仓库根目录
-& $py -m unittest discover -s tests        # L1（891 个）
-& $py tests\verify_astrbot_contract.py     # L2
-& $py tests\verify_integration.py          # L3（需要浏览器）
-& $py tests\verify_tools_e2e.py            # L4（需要浏览器）
-& $py tests\verify_release_ready.py        # 发布前自检
+python -m unittest discover -s tests
+python -m pytest tests/ -q
+python tests/verify_config_consistency.py
+python tests/verify_legacy_groups.py
+python tests/verify_compliance.py
+python tests/verify_release_ready.py
+python tests/verify_astrbot_contract.py
 ```
 
-**注意**：AstrBot 自带的那个解释器里没有 `pytest`（`ModuleNotFoundError`），所以上面一律用
-`unittest`；本机另有一个装了 pytest 的独立解释器（`D:\Python312\python.exe`），可以用它跑同一批
-用例（`python -m pytest tests/ -q`，实测 889 passed / 2 skipped / 1034 subtests passed，与 `unittest` 口径的 891 个
-用例一致 —— 差的 2 个是被 skip 的条目）。
+**强制卫生约束**：所有 import `astrbot` 的测试脚本必须在 import 前调用 `os.environ.setdefault("ASTRBOT_ROOT", ...)`，防止在仓库目录就地生成含主配置的 `data/cmd_config.json`（已由 `verify_release_ready.py` AST 静态拦截）。
 
-L3/L4 的强制安全边界（这些脚本会真的操作浏览器）：
-只访问 `example.com`；绝不借用用户标签页；不做 click/fill/press/upload/download/evaluate；
-绝不使用 `session stop --all`（会误停用户的 DSH 会话）；结束时按精确 id 清理自己的会话。
-断言"自己的会话没了"时，只比对自己创建的 session id，不能断言"浏览器会话数为 0"
-（那会把别人的会话算进来而误报）。并且以 daemon 为事实来源：清理后再查一次
-`session list`，必要时按精确 id 补刀，不要只信管理器自述"已清空"。
+### 6.1 已修复的真实缺陷（回归测试守护，勿回退）
 
-**L2/L4 的路径前提**：AstrBot 用 `__import__("data.plugins.<目录>.main")` 加载插件，
-所以脚本需要把 `~/.astrbot` 放进 `sys.path`，且插件要真的安装在
-`~/.astrbot/data/plugins/astrbot_plugin_bsk_browser/` 下。脚本已自行处理路径。
-
-**所有 import astrbot 的测试脚本必须先 `os.environ.setdefault("ASTRBOT_ROOT", ...)`**：
-AstrBot 解析数据路径时优先读该变量，否则普通模式下用当前工作目录
-（`astrbot_path.py:29-35`），会在项目里生成 `data/cmd_config.json`
-（AstrBot 主配置，含 provider API 密钥与管理员 QQ 号）—— 而本仓库是要公开发布的。
-这个坑栽过 3 次，现已由 `verify_release_ready.py` 静态扫描（AST 解析真实 import
-语句）自动拦截。
+1. stdin 提前关闭导致 `BSK_CANCEL_ON_STDIN_CLOSE=1` 误取消（`test_runner.py`）；
+2. Windows GBK 解码多语言页面崩溃（`test_runner.py::TestEncoding`）；
+3. VOM `@eN` 前缀丢失（`test_pages.py`）；
+4. 截图两层子目录清理失效（`test_shots.py`）；
+5. 硬编码超时忽略 `command_timeout_sec`（`test_service.py`）；
+6. 多浏览器静默随机选（`verify_browser_ambiguity.py`）；
+7. 启动超时留下永久孤儿浏览器窗口（`test_session.py` + D12）；
+8. `probe_browser` 同步阻塞事件循环（`test_service.py` + `test_logger_injection.py`）；
+9. Windows 桌面端闪现控制台黑框（`test_runner.py::TestWindowsNoConsoleWindow`）；
+10. 轮中 `req.func_tool.add_tool` 击穿 LLM KV 前缀缓存与 `deferred_tool_search` 不兼容（`test_kv_cache_static_tools.py`）；
+11. 关闭 `legacy_tools` 丢失诊断与直发截图能力（`test_v040_upgrade.py`）。
 
 ---
 
-## 6.1 已修复的真实 bug（回归测试守护，勿回退）
+## 7. 版本控制与许可
 
-记录这些是因为它们都属于"只有真实环境才暴露"的类型，改动相关代码时容易重新引入。
-
-| # | 缺陷 | 根因 | 表现 | 守护测试 |
-|---|---|---|---|---|
-| 1 | stdin 自杀式取消 | `communicate()` 会在读取前关掉 stdin，而环境变量设了 `BSK_CANCEL_ON_STDIN_CLOSE=1`，bsk 把"stdin 被关"当成用户按 Ctrl-C | 随机的 `tool dispatch cancelled after extension cleanup`；并发 8 个 observe 只有 5 个成功 | `test_runner.py` + L3 的并发用例 |
-| 2 | GBK 编码崩溃 | Windows 下 Python 默认用 cp936 解码，页面含阿拉伯文/俄文时抛 `UnicodeDecodeError`，且异常在 reader 线程抛出，主线程只看到 `None` | 读取任何多语言页面即崩，且报错信息毫无指向性 | `test_runner.py::TestEncoding` |
-| 3 | VOM ref 前缀丢失 | 正则捕获组漏了 `e`，`@e1` 被存成 `"1"` | 传给 bsk `--ref` 的值非法，所有元素操作失效 | `test_pages.py` |
-| 4 | 截图清理失效 | `cleanup_shots` 只下探一层，而文件写在 `shots/<session>/` 两层 | 清理永远返回 0，磁盘无限增长 | `test_shots.py` |
-| 5 | 配置项形同虚设 | 各命令硬编码超时，忽略用户的 `command_timeout_sec` | 用户调大超时对慢页面毫无帮助 | `test_service.py` |
-| 6 | 权限提示与实现相反 | `validate_settings` 的文案说白名单"不生效"，实际是白名单优先 | 用户按提示操作得到相反结果 | `test_config.py` |
-| 7 | 多浏览器时静默随机选 | `probe_browser` 只在恰好 1 个时自动选，多个时返回空 → 交 bsk 自选；且 README 已承诺"会报错"但代码没做 | 用户连了 2 个浏览器时"有时候对有时候不对"，无从排查 | `verify_browser_ambiguity.py` |
-| 8 | 测试自身泄漏会话 | 某用例把假 id `"zzzz"` 写进 args builder，导致懒创建的真实会话在重建时被遗弃 | 全量回归后 daemon 残留会话 | `verify_integration.py` 的差集断言 + 兜底强清 |
-| 9 | README 与实现方向相反 | `session_scope:"user"` 说"跨群共用"，实际键含 umo → 跨群独立 | 用户按文档理解会误判资源占用 | README 核对报告 |
-| 10 | 启动超时留下永久孤儿浏览器窗口 | 顺序是「先 `await self._start()`、成功后再 `_journal_add()`」；start 超时直接抛异常，落盘那一步**永远执行不到** | 窗口已经开出来但插件不知道它的 id，journal 里也没有它，`recover_orphans()` 够不着 → 桌面留下关不掉也清不掉的窗口，重启 AstrBot 同样带不走 | `test_session.py` 的可恢复启动用例 + `verify_recover_real.py`；机制见 §5 D12 |
-| 11 | `probe_browser` 同步阻塞事件循环 | 在 asyncio 线程直接调用 `subprocess.run([exe, "browsers", "--json"])`，且超时套用 `command_timeout_sec`（默认 60s） | 未配置 `browser_instance_id` 时，建会话前探测卡顿会冻结整个 AstrBot 事件循环长达 60 秒 | `test_service.py::TestBrowserProbeIsWiredIntoSessionCreation` + `test_logger_injection.py::TestSourceLevelLayering` |
-| 12 | Windows 桌面端调用 `bsk.exe` 闪黑框 | `create_subprocess_exec` 未在 `win32` 下传 `creationflags=subprocess.CREATE_NO_WINDOW` | 无控制台窗口的 AstrBot Desktop 每次调工具都在桌面闪现 cmd 黑框 | `test_runner.py::TestWindowsNoConsoleWindow` |
-| 13 | 过期旧工具引导语误导模型 | `service.observe()` 会话重建提示仍写 `bsk_open`、`main.py` 的 `bsk_evaluate` 说明仍写 `bsk_read`，而二者自 v0.3.0 起默认关闭 | 模型按提示调用未注册的旧工具导致失败 | `test_service.py::TestModernToolGuidance` |
-
-### 6.2 已确认的**固有行为**（不是 bug，但必须如实告知）
-
-这些是 bsk / 浏览器的固有性质，改不掉，只能让用户和模型都知道：
-
-| 行为 | 实测证据 | 应对 |
-|---|---|---|
-| **会话回收重建后，页面状态丢失** | 新会话停在空白页（`RootWebArea` 无标题、`text` 仅 61 字符、`ref_count=0`） | README 如实描述；`service.observe()` 检测到重建时在返回文本前插入提示，避免模型把空白页当成"网页没内容" |
-| **`session stop` 偶发瞬时失败** | bsk 0.3.2 会返回 `RpcError{ProtocolError,"Background execution cleanup timed out"}` | 已加有界重试（3 次）；journal + `recover_orphans()` 兜底 |
-| `label` 常为空字符串 | `bsk browsers --json` 的 `label: ""` | 只用 `instance_id` 指定浏览器；展示时回退 `browser_name` |
-| `snapshot` 与 `observe` 输出等价 | 实测逐字节相同且都不带截图 | 只用 `observe`，避免多花一倍时间 |
-| `observe` 无独立 title/url 字段 | 只能从 `RootWebArea "..."` 正则提取 | `bsk/pages.py` 负责解析 |
-| observe 视口 ≠ 截图像素 | 910x604 vs 1850x1208（DPR≈2） | 不要用 observe 坐标点截图位置 |
-| **全页截图耗时（关键数据，文档多处引用）** | 本机实测：短页面 `example.com` 视口截图 0.12s、全页截图 2.91s；长页面 Wikipedia 条目全页截图 11.72 / 11.11 / 10.91s（1820x11741，4.5MB） | ① 整页截图默认预算取 120s（约 10 倍余量），不是拍脑袋的 180s；② **"必须两处一起调大才能用整页截图"是错误说法** —— 实测只用了框架 120s 上限的约 1/10，默认配置下什么都不用改（该说法曾写在 README/ARCHITECTURE 里，已删除）；③ 真正要做的是钳制，别被框架从外面掐断（见 §5 D6） |
-| **框架超时是"每一步"的，不是"整个工具"的** | `astr_agent_tool_exec.py:691` 是 `await asyncio.wait_for(anext(wrapper), timeout=tool_call_timeout)` —— 包在每一次 `anext` 上 | async generator 若中途 yield，计时器会重置。`bsk_screenshot` 正是先 yield 图片再 yield 文本；但不要依赖这一点去绕过超时 —— 钳制仍是必需的，因为它同时保证了"超时由插件报中文"这件事 |
-
-### 6.3 logger 注入与数据落盘的守护测试
-
-这两项改动各有一个专门的测试文件。它们存在的理由都是"**表面行为相同、做错了看不出来**"：
-
-| 文件 | 针对的风险 | 关键断言 |
-|---|---|---|
-| `test_logger_injection.py` | "注入"与"被吞掉"在行为上无法区分 —— 若某处漏改、仍在调空实现，`NullLogger` 与真 logger 的表现完全一样 | 记录型假 logger 上**必须出现记录**（`test_injected_logger_actually_receives_records`）；未注入时全分支不抛异常；`bsk/` 零 `import logging`、零 `logging.getLogger`、零 `import astrbot`，且 `main.py` 亦无内置 logging（`ast` 扫描，非关键字搜索） |
-| `test_data_dir.py` | 落盘位置的断言极易写成"在临时目录里"——而测试自己就把 data_dir 造在临时目录下，那样写永远是绿的 | 降级目标钉到 `<系统临时目录>/astrbot_bsk_browser` 这一层；用假 runner 记录的 `--out` 实参验证截图真实落点；显式配置必须压过 `data_dir` |
-
-`test_journal.py::TestDefaultPath` 已按新语义改写：注入 `data_dir` 时落在其下，
-未注入时退回临时目录 —— **降级分支保留断言**，因为它是审核明确要求保留的行为。
-
----
-
-## 7. 版本控制
-
-- 仓库根 = 本仓库根目录（插件目录本身即仓库根，便于直接 clone 进 `data/plugins/`）
-- 分支模型：`main` 为稳定分支，功能在 `feat/*` 分支开发
-- 提交规范：Conventional Commits（`feat:` / `fix:` / `test:` / `docs:` / `chore:`）
-- 每个可工作状态打 tag（`v0.1.0` 等）
-- **必须提交的文件**：`LICENSE`、`README.md`、`CHANGELOG.md`、`.gitignore`
-- `.gitignore` 需排除：`__pycache__/`、`*.pyc`、测试产物、截图、`.venv/`
-
-**协议**：`MIT OR AGPL-3.0-or-later` 双许可（见调研报告 `07-agpl-redteam.md` 的结论）。文件布局：`LICENSE` **只放 MIT 全文**、`LICENSE-AGPL` 放 AGPL-3.0 全文、双许可声明与理由写在 README 第 12 节 —— 自定义声明混在 `LICENSE` 里会让 GitHub 的 licensee 匹配失败、侧栏显示 `Other`。
-**商标纪律**：插件名用 `astrbot_plugin_bsk_browser`，**不得**使用 "BrowserSkill" 作为产品名，README 必须含非官方声明。
+- 仓库根即插件根目录，便于直接安装进 `data/plugins/astrbot_plugin_bsk_browser/`；
+- 分支模型：`main` 为稳定分支，功能与文档改动在独立 `feat/*` / `fix/*` 分支开发，遵循 Conventional Commits；
+- 协议：`MIT OR AGPL-3.0-or-later` 双许可 —— `LICENSE` 仅放纯 MIT 全文（确保 GitHub licensee 正确识别），`LICENSE-AGPL` 放完整 AGPL-3.0 全文，双许可声明在 `README.md` 第 12 节；
+- 商标纪律：插件名固定为 `astrbot_plugin_bsk_browser`，严禁使用 "BrowserSkill" 作为产品名或展示名。
 
 ---
 
 ## 8. 合规清单（发布前逐条自检）
 
-- [ ] 不包含 `bsk` 二进制
-- [ ] 不复制 Tencent/BrowserSkill 的任何源码/schema/skill 文档
-- [ ] 不复制 AstrBot 源码（写了 AGPL 代码就必须 AGPL）
-- [ ] 未使用官方模板 "Use this template" 建仓
-- [ ] `LICENSE` 是纯 MIT 全文（不带自定义声明）、`LICENSE-AGPL` 是 AGPL-3.0 全文，双许可声明在 README §12
-- [ ] README 含：非官方声明、致谢 Tencent/BrowserSkill、隐私提醒、已知限制
-- [ ] 仓库公开（满足 AGPL §13）
+- [x] 不包含 `bsk` 二进制或浏览器扩展
+- [x] 不复制 Tencent/BrowserSkill 的任何源码 / schema / SKILL.md
+- [x] 不复制 AstrBot 或其他第三方插件源码
+- [x] 全仓 19 个产品 `.py` 文件零 `import logging` / `logging.getLogger` / 裸 `print()`
+- [x] `LICENSE` 为纯 MIT 全文、`LICENSE-AGPL` 为完整 AGPL-3.0 全文、双许可声明在 README §12
+- [x] README 含：第三方非官方集成声明、致谢 Tencent/BrowserSkill、隐私与安全提醒、已知限制
+- [x] 仓库公开（满足 AGPL §13）
 
 ---
 
-## 9. 交付物
+## 9. 交付物与运行期数据
 
 ```
 astrbot_plugin_bsk_browser/
-├── main.py                  # 框架适配层（唯一 import astrbot 的地方）
-├── bsk/                     # 纯逻辑包
+├── main.py
+├── cep_bridge.py
+├── bsk/
 │   ├── __init__.py
-│   ├── logger.py            #   日志接口 + NullLogger 兜底（零依赖）
-│   ├── paths.py             #   插件数据目录解析与降级（零依赖）
-│   ├── models.py
-│   ├── errors.py
 │   ├── config.py
-│   ├── cooperation.py        #   bsk 0.4.x/0.5.0 协作控制协议纯逻辑层
-│   ├── runner.py
-│   ├── session.py
+│   ├── cooperation.py
+│   ├── daemon.py
+│   ├── errors.py
+│   ├── journal.py
+│   ├── logger.py
+│   ├── models.py
 │   ├── pages.py
+│   ├── paths.py
+│   ├── runner.py
+│   ├── sandbox.py
+│   ├── service.py
+│   ├── service_v040.py
+│   ├── session.py
 │   ├── shots.py
-│   ├── journal.py            #   会话所有权 journal（原子写 + 损坏容错）
-│   ├── tools.py              #   8 个主工具的规格唯一事实源（schema + 归一化 + 校验）
-│   └── service.py
-├── tests/                   # L1 单元测试
+│   └── tools.py
+├── docs/
+│   ├── architecture.png     # 2x 高分静态架构图（README 顶部预览）
+│   ├── architecture.html    # 可交互架构图（明暗主题 + 5 导览视图 + 节点详情）
+│   └── architecture.json    # v0.5.0 架构结构清单
+├── tests/
 ├── metadata.yaml
 ├── _conf_schema.json
 ├── requirements.txt         # 空（纯标准库）
 ├── LICENSE
+├── LICENSE-AGPL
+├── logo.png
 ├── README.md
 ├── CHANGELOG.md
-├── ARCHITECTURE.md          # 本文件
+├── ARCHITECTURE.md
 └── .gitignore
 ```
 
-**运行期数据**（不进版本库，位于 AstrBot 的数据目录下）：
+**运行期数据**（不进版本库，位于 AstrBot 插件数据目录 `data/plugin_data/astrbot_plugin_bsk_browser/` 下）：
 
 ```
 data/plugin_data/astrbot_plugin_bsk_browser/
-├── sessions.json            # 会话所有权 journal（跨重启持久化）
-└── shots/                   # 截图（按会话分子目录，自动清理）
+├── sessions.json            # 会话所有权台账（跨重启精确回收）
+├── shots/                   # 截图（按会话分子目录，自动清理）
+├── downloads/               # 网页下载安全沙箱（按体积上限与时间清理）
+├── uploads/                 # 默认允许上传的白名单目录
+├── observations/            # --save-full 与 bsk_inspect(view) 离线观察目录
+├── videos/                  # bsk_video 录屏导出目录
+└── traces/                  # bsk_record 操作录制轨迹目录
 ```
