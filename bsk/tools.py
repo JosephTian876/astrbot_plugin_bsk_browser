@@ -1038,26 +1038,27 @@ TOOL_SCHEMAS: dict[str, dict] = {
 
 TOOL_DESCRIPTIONS: dict[str, str] = {
     "bsk_session": (
-        "管理浏览器会话、一键打开/增量同步页面、诊断环境状态及管理 Firefox BiDi 增强模式。"
+        "管理浏览器会话，支持一键打开链接、访问网址、浏览网页、增量同步页面、诊断环境状态及管理 Firefox BiDi 增强模式（browser open/sync url）。"
         "action 取 start / stop / list / open / sync / status / browsers / "
         "browser_enhance / browser_enhance_status / browser_restore_normal。"
-        "推荐使用 open（一键建会+打开+紧凑同步）与 sync（支持 compact 增量 diff、find 过滤、"
+        "推荐使用 open（一键建会+打开网页+紧凑同步）与 sync（支持 compact 增量 diff、find 过滤、"
         "start_line 窗口与 save_full 落盘）；查连接/版本漂移请用 status 或 browsers。"
     ),
     "bsk_page": (
-        "在当前标签页上导航与等待。action 取 navigate / back / forward / reload / wait / "
+        "在浏览器当前标签页打开链接、打开网页、访问网址、浏览网页与等待（browser open/navigate url）。"
+        "action 取 navigate / back / forward / reload / wait / "
         "wait_for_element / wait_ms。navigate 必填 url；wait_for_element 等待指定元素变为 "
         "visible/hidden/attached/detached；wait_ms 在后台等待指定毫秒。"
     ),
     "bsk_inspect": (
-        "读取与抽取页面内容，以及截图（支持全页截图与直接发图给用户）。"
+        "在浏览器中读取网页正文、查看网页与链接内容、抽取页面字段以及网页截图（browser read/extract/screenshot，支持全页截图与直接发图给用户）。"
         "action 取 observe / snapshot / html / screenshot / console / network / read / extract / view。"
-        "读页面优先 observe 或 bsk_session(sync)；无 JS 精准读字段/表格优先 read / extract；"
+        "浏览网页与读页面优先 observe 或 bsk_session(sync)；无 JS 精准读字段/表格优先 read / extract；"
         "screenshot 支持 full_page 与 send_to_user=true 直接发图到聊天；view 离线检索已保存观察文件。"
         "需要抓包、网络规则、重放等调试能力时改用 bsk_debug。"
     ),
     "bsk_plan": (
-        "多步原子批处理与单步同步执行（大幅减少对话轮次）。"
+        "浏览器网页自动化多步原子批处理与单步同步执行（browser batch/workflow，适合打开网页后连续填表、搜索、点击，大幅减少对话轮次）。"
         "action 取 run（默认，按序执行 1–20 个步骤、遇错即停并返回同步后状态，支持 until_visible 与 expect）"
         "或 step（执行单步动作并自动等待就绪与同步）。填表/搜索/连续点击等场景强烈优先用本工具。"
     ),

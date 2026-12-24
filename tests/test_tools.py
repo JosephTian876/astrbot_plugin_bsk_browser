@@ -197,6 +197,20 @@ class TestToolShape(unittest.TestCase):
                 f"{name} 的描述不含中文",
             )
 
+    def test_core_descriptions_have_cjk_search_intent_keywords(self) -> None:
+        """核心工具描述应包含自然中英文检索意图词，便于 deferred_tool_search 命中。"""
+        expected_keywords = {
+            "bsk_session": ("打开链接", "访问网址", "浏览网页", "browser"),
+            "bsk_page": ("打开链接", "打开网页", "访问网址", "browser"),
+            "bsk_inspect": ("读取网页正文", "网页截图", "浏览网页", "browser"),
+            "bsk_plan": ("浏览器", "打开网页", "browser"),
+        }
+        for name, keywords in expected_keywords.items():
+            desc = tools.TOOL_DESCRIPTIONS[name]
+            self.assertLessEqual(len(desc), 360, f"{name} 描述过长：{len(desc)}")
+            for kw in keywords:
+                self.assertIn(kw, desc, f"{name} 描述缺少检索词 {kw!r}")
+
 
 class TestSchemaValidity(unittest.TestCase):
     """schema 结构必须能被 AstrBot 正常序列化给 provider。"""
