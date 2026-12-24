@@ -46,6 +46,7 @@ from .bsk.errors import BskError
 from .bsk.models import ConsoleLog
 from .bsk.service import BskService
 from .bsk.tools import BskToolError
+from .cep_bridge import BskCepBridge
 
 __all__ = ["BskBrowserPlugin"]
 
@@ -372,10 +373,22 @@ class BskBrowserPlugin(Star):
     def __init__(self, context: Context, config: dict | None = None) -> None:
         super().__init__(context)
 
+        # 保留原始配置对象引用（AstrBotConfig 或 dict），便于 CEP v2 安全快捷配置
+        # 经 save_config() 持久化；未传入或非映射类型时退回空 dict，不破坏既有构造约定。
+        if isinstance(config, dict) or (
+            config is not None
+            and hasattr(config, "__getitem__")
+            and hasattr(config, "__setitem__")
+        ):
+            self._raw_config: Any = config
+        else:
+            self._raw_config = {}
+
         # 先解析插件数据目录：journal 与截图的默认落点都基于它
         # （持久化数据必须落在 data/plugin_data/<插件名> 下，见 bsk/paths.py）。
         # 这一步永不抛异常：拿不到就返回空串，由 bsk/paths.py 降级到系统临时目录。
         data_dir = self._resolve_data_dir()
+        self._data_dir: str = data_dir
         self.settings: Settings = parse_settings(config, data_dir=data_dir)
 
         # 读出框架自己的单次工具调用上限（AstrBot 主配置里的 tool_call_timeout），
@@ -396,6 +409,8 @@ class BskBrowserPlugin(Star):
 
         self._reap_task: asyncio.Task[None] | None = None
         self._closed = False
+        self._tools_configured = False
+        self._cep_bridge = BskCepBridge(self, logger=astrbot_logger)
 
     def _resolve_data_dir(self) -> str:
         """解析插件数据目录（``data/plugin_data/astrbot_plugin_bsk_browser``）。
@@ -504,6 +519,11 @@ class BskBrowserPlugin(Star):
         for warning in self.service.startup_warnings():
             astrbot_logger.warning("[bsk_browser] %s", warning)
 
+        # 主动探测一次陪伴小屋 CEP v2 宿主（纯鸭子类型 O(1) 探测，未安装或尚未启动时静默跳过；
+        # 若陪伴插件晚于本插件加载，宿主启动后会调用 on_companion_cep_ready 完成零轮询挂载）。
+        # 放在 enabled 检查之前，便于停用状态下仍能在陪伴小屋中查看状态并重新启用。
+        self._cep_bridge.bind_from_context()
+
         if not self.settings.enabled:
             astrbot_logger.info("[bsk_browser] 插件已在配置中停用，不会注册任何浏览器操作。")
             return
@@ -571,6 +591,7 @@ class BskBrowserPlugin(Star):
         # 选配静态扩展工具（bsk_video / bsk_record / bsk_recipe）仅在对应开关开启时激活；
         # 均于启动期一次性静态决定，绝不在对话中途改写 req.func_tool（保护 KV 缓存）。
         self._deactivate_disabled_optin_tools()
+        self._tools_configured = True
 
         # 自 v0.3.3 起，bsk_debug 始终在启动期保持静态注册（active=True），
         # 不再按 lazy_debug_tool 停用并在对话中途改写 req.func_tool，
@@ -702,6 +723,67 @@ class BskBrowserPlugin(Star):
                 if tool is not None:
                     tool.active = False
 
+    def on_companion_cep_ready(self, extension_api: Any) -> bool:
+        """CEP v2 零轮询就绪钩子：由陪伴宿主在启动或热重载完成时按鸭子类型触发。"""
+        return self._cep_bridge.on_companion_cep_ready(extension_api)
+
+    def _apply_runtime_settings(self, new_settings: Settings) -> None:
+        """热更新安全运行参数至插件与服务层（由 CEP 面板安全配置更新触发）。"""
+        self.settings = new_settings
+        apply_service = getattr(self.service, "apply_settings", None)
+        if callable(apply_service):
+            apply_service(new_settings)
+        else:
+            self.service.settings = new_settings
+
+        if new_settings.enabled and not self._closed:
+            if not self._tools_configured:
+                try:
+                    self._apply_tool_schemas()
+                    if not new_settings.legacy_tools:
+                        self._deactivate_legacy_tools()
+                    elif not new_settings.legacy_fringe_tools:
+                        self._deactivate_legacy_tools(fringe_only=True)
+                    self._deactivate_disabled_optin_tools()
+                    self._tools_configured = True
+                except Exception as exc:  # noqa: BLE001
+                    astrbot_logger.debug("[bsk_browser] 热启用初始化工具 schema 失败（忽略）：%r", exc)
+
+            if self._reap_task is None and new_settings.idle_release_sec > 0:
+                try:
+                    asyncio.get_running_loop()
+                    self._reap_task = asyncio.create_task(self._idle_reaper())
+                except RuntimeError:
+                    pass
+
+    def _touch_cep_lease(self, session_key: str, event: Any) -> None:
+        """在活跃浏览器会话期间轻轻持有可选的 CEP v2 活动租约（未授权时 O(1) 无操作）。"""
+        if not self._cep_bridge.has_activity_lease_support():
+            return
+        try:
+            sender = str(event.get_sender_id() or "").strip()
+        except Exception:  # noqa: BLE001
+            sender = ""
+        if not sender:
+            return
+        try:
+            stats = self.service.sessions.stats()
+            details = stats.get("details") if isinstance(stats, dict) else None
+            if isinstance(details, list):
+                for item in details:
+                    if not isinstance(item, dict):
+                        continue
+                    item_key = str(item.get("key") or "")
+                    item_sid = str(item.get("session_id") or "")
+                    if item_key and (
+                        item_key == session_key
+                        or (item_sid and item_sid == session_key)
+                    ):
+                        self._cep_bridge.touch_activity_lease(item_key, user_id=sender)
+                        break
+        except Exception:  # noqa: BLE001
+            pass
+
     async def terminate(self) -> None:
         """插件卸载/停用时调用：关闭所有浏览器会话。
 
@@ -710,6 +792,7 @@ class BskBrowserPlugin(Star):
         不抛异常"的：任何一步失败都只记日志。
         """
         self._closed = True
+        self._cep_bridge.unbind()
 
         if self._reap_task is not None:
             self._reap_task.cancel()
@@ -740,6 +823,7 @@ class BskBrowserPlugin(Star):
                     return
                 reaped = await self.service.sessions.reap_idle()
                 if reaped:
+                    self._cep_bridge.sync_activity_leases()
                     astrbot_logger.info("[bsk_browser] 回收了 %d 个空闲浏览器会话。", reaped)
             except asyncio.CancelledError:
                 return
@@ -957,7 +1041,7 @@ class BskBrowserPlugin(Star):
 
         # --- 第 3 步：分派 ---
         try:
-            return await self._run_tool(tool, event, args)
+            result = await self._run_tool(tool, event, args)
         except BskError as exc:
             return self._fail(
                 f"{_ACTION_LABEL.get(tool, tool)}失败：{exc.friendly}"
@@ -969,6 +1053,13 @@ class BskBrowserPlugin(Star):
                 "这是插件内部的故障，请把这次调用的参数告诉用户，"
                 "并建议他查看 AstrBot 日志。"
             )
+        if tool != "bsk_load_tools" and not (
+            tool == "bsk_session"
+            and args.get("action") in ("list", "status", "browsers", "stop")
+        ):
+            lease_key = str(args.get("session") or "").strip() or self._key(event)
+            self._touch_cep_lease(lease_key, event)
+        return result
 
     async def _run_tool(self, tool: str, event: AstrMessageEvent, args: dict) -> str:
         """把校验过的参数按工具名路由到 ``service`` 的对应方法并渲染结果。
@@ -1061,6 +1152,7 @@ class BskBrowserPlugin(Star):
 
         if action == "stop":
             info = await self.service.stop_session(args.get("session", ""))
+            self._cep_bridge.sync_activity_leases()
             if info.get("stopped"):
                 return (
                     f"已停止浏览器会话 {info.get('session_id') or ''}。".rstrip()
@@ -1070,6 +1162,7 @@ class BskBrowserPlugin(Star):
 
         if action == "status":
             info = await self.service.status(key)
+            self._cep_bridge.record_status_probe(info)
             return self._render_status(info)
 
         if action == "browsers":
@@ -2518,6 +2611,7 @@ class BskBrowserPlugin(Star):
         key = self._key(event)
         try:
             closed = await self.service.close_session(key)
+            self._cep_bridge.sync_activity_leases()
             if closed:
                 return "已关闭浏览器会话。"
             return "当前没有正在使用的浏览器会话。"
@@ -2547,6 +2641,7 @@ class BskBrowserPlugin(Star):
 
         try:
             info = await self.service.status(self._key(event))
+            self._cep_bridge.record_status_probe(info)
             return self._render_status(info)
         except Exception as exc:  # noqa: BLE001
             astrbot_logger.exception("[bsk_browser] bsk_status 未预期错误")

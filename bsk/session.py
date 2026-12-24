@@ -1337,6 +1337,27 @@ class SessionManager:
             "recent_stop_errors": list(self._recent_stop_errors),
         }
 
+    def apply_settings(self, settings: "Settings | Any") -> None:
+        """热刷新会话池的可调运行参数（并发上限、空闲回收阈值、命令超时）。"""
+        self._max_sessions = max(
+            1,
+            _as_int(
+                _setting(settings, "max_sessions", self._max_sessions),
+                self._max_sessions,
+            ),
+        )
+        self._idle_release_sec = _as_float(
+            _setting(settings, "idle_release_sec", self._idle_release_sec),
+            self._idle_release_sec,
+        )
+        timeout = _as_float(
+            _setting(settings, "command_timeout_sec", self._command_timeout),
+            self._command_timeout,
+        )
+        if timeout > 0:
+            self._command_timeout = timeout
+            self._start_timeout = max(START_TIMEOUT_FLOOR_SEC, self._command_timeout)
+
     async def close(self) -> None:
         """释放全部资源（等价 ``release_all`` + 清理内部状态）。
 

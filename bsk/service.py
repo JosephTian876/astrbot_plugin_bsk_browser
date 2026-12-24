@@ -255,6 +255,35 @@ class BskService(_V040ServiceMixin):
             logger=self._logger,
         )
 
+    def apply_settings(self, settings: Settings) -> None:
+        """热刷新服务层、子进程执行器、托管器与会话池的可调运行参数。"""
+        self.settings = settings
+        idle_cfg = getattr(settings, "idle_release_sec", 240.0)
+        bsk_session_idle = (
+            max(300.0, float(idle_cfg) + 60.0)
+            if isinstance(idle_cfg, (int, float))
+            and not isinstance(idle_cfg, bool)
+            and math.isfinite(idle_cfg)
+            and idle_cfg > 0
+            else 300.0
+        )
+        if self.runner is not None:
+            cmd_timeout = getattr(settings, "command_timeout_sec", None)
+            if (
+                isinstance(cmd_timeout, (int, float))
+                and not isinstance(cmd_timeout, bool)
+                and math.isfinite(cmd_timeout)
+                and cmd_timeout > 0
+            ):
+                self.runner.default_timeout = max(1.0, float(cmd_timeout))
+            self.runner.session_idle_sec = bsk_session_idle
+        supervisor = getattr(self, "daemon", None)
+        if supervisor is not None and hasattr(supervisor, "_session_idle_sec"):
+            supervisor._session_idle_sec = max(60, int(bsk_session_idle))
+        apply_sessions = getattr(self.sessions, "apply_settings", None)
+        if callable(apply_sessions):
+            apply_sessions(settings)
+
     def _make_journal(self) -> SessionJournal:
         """按配置构造 journal；没配就用插件数据目录下的默认位置。
 
