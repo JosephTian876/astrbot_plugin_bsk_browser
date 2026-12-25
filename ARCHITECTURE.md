@@ -1,6 +1,6 @@
 # astrbot_plugin_bsk_browser — 架构与实施方案
 
-> 版本：`v0.5.0`（13 个静态工具族 / 94 action + 8 个兼容旧工具；默认静态激活 15 个，关闭 `legacy_tools` 为 11 个且零能力损失）
+> 版本：`v0.5.1`（13 个静态工具族 / 94 action + 8 个兼容旧工具；默认静态激活 15 个，关闭 `legacy_tools` 为 11 个且零能力损失）
 > 目标协议：腾讯 BrowserSkill `bsk CLI 0.7.1` / `Protocol 2.1`
 >
 > 全部数字（模块行数、工具数、action 数、配置数、用例数、字符数）均为本机实测值，未估算。

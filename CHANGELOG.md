@@ -4,6 +4,16 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.5.1] - 2026-12-25
+
+延迟工具检索命中率补丁版：为核心浏览器工具的描述补充自然中英文检索意图关键词，显著提升 AstrBot 4.30+ `deferred_tool_search` 模式下用户以中文（如「打开链接」「访问网址」「浏览网页」「读取网页正文」「网页截图」等）发起网页操作请求时的工具召回准确度。**零配置变更、零 schema 变更，完全向后兼容。**
+
+### 改进
+
+- **补充核心工具中英文检索意图词以提升 `deferred_tool_search` 命中率（`bsk/tools.py`）**：
+  - 为 `bsk_session`、`bsk_page`、`bsk_inspect`、`bsk_plan` 的 `TOOL_DESCRIPTIONS` 补充自然中英文检索意图关键词（`打开链接` / `打开网页` / `访问网址` / `浏览网页` / `读取网页正文` / `网页截图` / `browser` 等），保持全部既有参数 schema、长度预算上限（`<= 360` 字符）与启动期静态确定性注册约束不变；
+  - 新增 `tests/test_tools.py` 单元测试 `test_core_descriptions_have_cjk_search_intent_keywords` 锁死核心工具中英文检索关键词与长度预算，防止后续改写回归。
+
 ## [0.5.0] - 2026-12-24
 
 ### 新增

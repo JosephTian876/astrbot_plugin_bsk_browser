@@ -550,7 +550,7 @@ astrbot_plugin_bsk_browser/
 │   └── service_v040.py      #   bsk 0.7.1 扩展编排 Mixin（plan/read/extract/dialog/ledger/BiDi/选配）
 ├── docs/                    # v0.5.0 架构图（PNG + 可交互 HTML + JSON 结构清单）
 ├── tests/                   # 单元测试、契约测试、合规/隐私/发布自检脚本
-├── metadata.yaml            # AstrBot 插件元信息（v0.5.0）
+├── metadata.yaml            # AstrBot 插件元信息（v0.5.1）
 ├── _conf_schema.json        # 27 项配置 schema
 ├── requirements.txt         # 纯标准库，零第三方依赖
 ├── ARCHITECTURE.md          # 架构设计、硬约束与关键决策文档
