@@ -93,6 +93,13 @@ def _load_plugin_module():
 
             return _decorator
 
+        @staticmethod
+        def on_astrbot_loaded():
+            def _decorator(fn):
+                return fn
+
+            return _decorator
+
     class _FakeStar:
         def __init__(self, context) -> None:
             self.context = context
@@ -205,7 +212,8 @@ class TestKvCacheStaticTools(unittest.IsolatedAsyncioTestCase):
                         self.assertIsNotNone(debug_tool)
                         self.assertIsNotNone(load_tool)
                         self.assertTrue(debug_tool.active)
-                        self.assertTrue(load_tool.active)
+                        # v0.6.0 起 legacy_tools 默认关闭，bsk_load_tools 归入兼容工具默认停用
+                        self.assertFalse(load_tool.active)
                         self.assertFalse(debug_tool.always_load)
                         self.assertIn("action", debug_tool.parameters.get("properties", {}))
                         self.assertEqual(len(debug_tool.parameters["properties"]), 28)

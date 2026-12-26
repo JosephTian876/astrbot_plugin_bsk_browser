@@ -81,8 +81,10 @@ EXPECTED_ACTIONS = {
         "list",
         "open",
         "sync",
+        "wait",
         "status",
         "browsers",
+        "diagnostics",
         "browser_enhance",
         "browser_enhance_status",
         "browser_restore_normal",
@@ -267,9 +269,14 @@ class TestDebugSplit(unittest.TestCase):
     """
 
     def test_debug_only_params_absent_from_inspect(self) -> None:
-        """防回归：这 23 个参数一个都不许留在 bsk_inspect 里。"""
+        """防回归：bsk_debug 独占参数不许留在 bsk_inspect 里（url 已用于 bsk 0.7.1 network --url 过滤）。"""
         props = tools.TOOL_SCHEMAS["bsk_inspect"]["properties"]
-        leaked = [name for name in DEBUG_ONLY_PARAMS if name in props]
+        shared_with_network = {"url"}
+        leaked = [
+            name
+            for name in DEBUG_ONLY_PARAMS
+            if name not in shared_with_network and name in props
+        ]
         self.assertEqual(
             leaked,
             [],

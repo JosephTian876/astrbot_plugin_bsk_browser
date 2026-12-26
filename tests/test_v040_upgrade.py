@@ -136,7 +136,7 @@ class _MockRunner:
         self.session_idle_sec: float | None = 300.0
 
     def resolve(self) -> str:
-        return "C:\\Users\\UwU\\.local\\bin\\bsk.exe"
+        return "C:\\Users\\Alice\\.local\\bin\\bsk.exe"
 
     async def run(
         self,
@@ -502,17 +502,23 @@ class TestV040ServiceAndMainE2E(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any(c[0] == "open" and "--compact" in c for c in fake_runner.calls))
             self.assertTrue(any(c[0] == "sync" and "--find" in c and "--save-full" in c for c in fake_runner.calls))
 
-            # plan 多步批处理
+            # plan 多步批处理（单步 expect 放在 steps[i] 内，严禁顶层 --expect）
             await svc.run_plan(
                 "k1",
-                steps=[{"action": "fill", "ref": "@e1", "value": "hi"}, {"action": "click", "ref": "@e2"}],
+                steps=[
+                    {"action": "fill", "ref": "@e1", "value": "hi"},
+                    {
+                        "action": "click",
+                        "ref": "@e2",
+                        "expect": [{"target": "@e2", "field": "text", "equals": "提交"}],
+                    },
+                ],
                 until_visible="#done",
-                expect=[{"target": "@e2", "field": "text", "equals": "提交"}],
             )
             plan_call = next(c for c in fake_runner.calls if c[0] == "plan")
             self.assertIn("--steps", plan_call)
             self.assertIn("--until-visible", plan_call)
-            self.assertIn("--expect", plan_call)
+            self.assertNotIn("--expect", plan_call)
 
             # read / extract / dialog / operation / wait_for_element / wait_ms
             await svc.read_dom("k1", selector="h1", fields=[{"key": "t", "read": "text"}])

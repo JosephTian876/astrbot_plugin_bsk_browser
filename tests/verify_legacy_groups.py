@@ -88,7 +88,7 @@ def record(name: str, ok: bool, detail: str = "") -> None:
     print(f"[{mark}] {name}" + (f" —— {detail}" if detail else ""))
 
 
-# 10 个核心静态新工具（v0.4.0 新增 bsk_plan / bsk_ledger；bsk_video/record/recipe 为选配默认停用）。
+# 9 个精干核心静态新工具（v0.6.0 起 bsk_load_tools 归入 legacy_tools；bsk_evaluate 由 enable_evaluate 门控）。
 NEW_TOOLS: tuple[str, ...] = (
     "bsk_session",
     "bsk_page",
@@ -96,22 +96,21 @@ NEW_TOOLS: tuple[str, ...] = (
     "bsk_plan",
     "bsk_ledger",
     "bsk_debug",
-    "bsk_load_tools",
     "bsk_interact",
     "bsk_tabs",
     "bsk_assist",
 )
 
-# ``lazy_debug_tool=true``（默认）时不注册给模型的新工具。
-# 写死的理由同上；它必须与 main.py 的 LAZY_TOOL_NAMES 一致。
+# ``lazy_debug_tool=true``（默认）时依然静态注册的新工具（保护 KV 缓存）。
 LAZY_TOOLS: tuple[str, ...] = ("bsk_debug",)
 
-# core：常用且无等价替代的旧工具，``legacy_tools=true`` 时应当始终在。
+# core + 引导：legacy_tools=true 时激活。
 CORE_TOOLS: tuple[str, ...] = (
     "bsk_screenshot",
     "bsk_close",
     "bsk_status",
     "bsk_logs",
+    "bsk_load_tools",
 )
 
 # fringe：都有等价新工具，由 ``legacy_fringe_tools`` 控制。
@@ -155,24 +154,29 @@ async def observe(config: dict) -> set[str]:
 
 
 def check_group(
-    label: str, got: set[str], *, expect_legacy: bool, expect_fringe: bool
+    label: str,
+    got: set[str],
+    *,
+    expect_legacy: bool,
+    expect_fringe: bool,
+    expect_evaluate: bool = False,
 ) -> None:
-    """核对一种组合的注册结果：总数 + 逐个名字（v0.3.3 起 8 个新工具均静态注册）。"""
+    """核对一种组合的注册结果：总数 + 逐个名字（v0.6.0 默认 9 个精干核心静态工具）。"""
     expected = set(NEW_TOOLS)
     if expect_legacy:
         expected |= set(CORE_TOOLS)
         if expect_fringe:
             expected |= set(FRINGE_TOOLS)
-    expected.add("bsk_evaluate")
+    if expect_evaluate:
+        expected.add("bsk_evaluate")
 
     record(
         f"{label}：注册数 = {len(expected)}",
         got == expected,
         f"实际 {len(got)} 个；多了 {sorted(got - expected)}；少了 {sorted(expected - got)}",
     )
-    # 逐组单独报，失败时能一眼看出是哪一组的问题。
     record(
-        f"{label}：10 个核心新工具全部静态注册",
+        f"{label}：9 个核心静态工具全部注册",
         set(NEW_TOOLS) <= got,
         f"缺 {sorted(set(NEW_TOOLS) - got)}",
     )
@@ -182,7 +186,7 @@ def check_group(
         f"实际命中 {sorted(set(LAZY_TOOLS) & got)}",
     )
     record(
-        f"{label}：core 4 个{'在' if expect_legacy else '不在'}注册表里",
+        f"{label}：兼容 core+引导 5 个{'在' if expect_legacy else '不在'}注册表里",
         (set(CORE_TOOLS) <= got) if expect_legacy else not (set(CORE_TOOLS) & got),
         f"core 实际命中 {sorted(set(CORE_TOOLS) & got)}",
     )
@@ -194,9 +198,9 @@ def check_group(
         f"fringe 实际命中 {sorted(set(FRINGE_TOOLS) & got)}",
     )
     record(
-        f"{label}：bsk_evaluate 不受这组开关影响（始终在）",
-        "bsk_evaluate" in got,
-        f"实际 {sorted(n for n in got if n == 'bsk_evaluate') or '不在'}",
+        f"{label}：bsk_evaluate 按 enable_evaluate={'开启' if expect_evaluate else '关闭'} 控制",
+        ("bsk_evaluate" in got) == expect_evaluate,
+        f"实际 {'在' if 'bsk_evaluate' in got else '不在'}",
     )
 
 
@@ -204,35 +208,35 @@ async def main() -> int:
     base = {"bsk_path": "bsk", "admin_only": True, "screenshot_path": ""}
 
     print("=" * 74)
-    print("旧工具两级开关：legacy_tools × legacy_fringe_tools")
+    print("v0.6.0 静态工具分组开关：legacy_tools × legacy_fringe_tools × enable_evaluate × enabled")
     print("=" * 74)
 
-    print("\n--- 1. legacy_tools=true, legacy_fringe_tools=true → 15 个 ---")
+    print("\n--- 1. legacy_tools=true, legacy_fringe_tools=true → 17 个 ---")
     got = await observe({**base, "legacy_tools": True, "legacy_fringe_tools": True})
     print(f"    实际注册：{sorted(got)}")
     check_group("组合1 (true,true)", got, expect_legacy=True, expect_fringe=True)
 
-    print("\n--- 2. legacy_tools=true, legacy_fringe_tools=false → 12 个 ---")
+    print("\n--- 2. legacy_tools=true, legacy_fringe_tools=false → 14 个 ---")
     got = await observe({**base, "legacy_tools": True, "legacy_fringe_tools": False})
     print(f"    实际注册：{sorted(got)}")
     check_group("组合2 (true,false)", got, expect_legacy=True, expect_fringe=False)
 
-    print("\n--- 3. legacy_tools=false, legacy_fringe_tools=true → 8 个 ---")
+    print("\n--- 3. legacy_tools=false, legacy_fringe_tools=true → 9 个 ---")
     got = await observe({**base, "legacy_tools": False, "legacy_fringe_tools": True})
     print(f"    实际注册：{sorted(got)}")
     check_group("组合3 (false,true)", got, expect_legacy=False, expect_fringe=False)
 
-    print("\n--- 4. legacy_tools=false, legacy_fringe_tools=false → 8 个 ---")
+    print("\n--- 4. legacy_tools=false, legacy_fringe_tools=false → 9 个 ---")
     got = await observe({**base, "legacy_tools": False, "legacy_fringe_tools": False})
     print(f"    实际注册：{sorted(got)}")
     check_group("组合4 (false,false)", got, expect_legacy=False, expect_fringe=False)
 
-    print("\n--- 5. 默认配置（两项都不填）→ 走 legacy_tools=true + fringe=false ---")
+    print("\n--- 5. 默认配置（两项都不填）→ v0.6.0 默认 9 个精干静态核心工具 ---")
     got = await observe(dict(base))
     print(f"    实际注册：{sorted(got)}")
-    check_group("默认配置", got, expect_legacy=True, expect_fringe=False)
+    check_group("默认配置", got, expect_legacy=False, expect_fringe=False)
 
-    print("\n--- 6. enable_evaluate=true 不改变注册数量（它只是权限门）---")
+    print("\n--- 6. enable_evaluate=true 时静态激活 bsk_evaluate ---")
     got = await observe(
         {
             **base,
@@ -242,48 +246,37 @@ async def main() -> int:
         }
     )
     record(
-        "6.1 enable_evaluate=true 时仍是 18 个（10 核心 + 7 旧 + bsk_evaluate）",
+        "6.1 enable_evaluate=true 时是 18 个（9 核心 + 8 兼容 + bsk_evaluate）",
         len(got) == 18,
         f"实际 {len(got)} 个",
     )
     record(
-        "6.2 enable_evaluate=true 时 bsk_evaluate 仍在",
+        "6.2 enable_evaluate=true 时 bsk_evaluate 已激活",
         "bsk_evaluate" in got,
         "",
     )
 
-    print("\n--- 7. lazy_debug_tool=false → bsk_debug 同样静态注册 ---")
-    got = await observe({**base, "lazy_debug_tool": False})
-    print(f"    实际注册：{sorted(got)}")
+    print("\n--- 7. enabled=false → 0 个工具激活 ---")
+    got = await observe({**base, "enabled": False})
     record(
-        "7.1 lazy_debug_tool=false 时 bsk_debug 已注册",
-        "bsk_debug" in got,
-        f"实际 {'在' if 'bsk_debug' in got else '不在'}",
-    )
-    record(
-        "7.2 lazy_debug_tool=false 时 bsk_load_tools 仍注册（只读指引）",
-        "bsk_load_tools" in got,
-        f"实际 {'在' if 'bsk_load_tools' in got else '不在'}",
-    )
-    record(
-        "7.3 lazy_debug_tool=false 时注册数与默认一致（15 个）",
-        len(got) == 15,
-        f"实际 {len(got)} 个（10 新 + 4 core + bsk_evaluate）",
+        "7.1 enabled=false 时全部 21 个工具均停用",
+        len(got) == 0,
+        f"实际 {len(got)} 个：{sorted(got)}",
     )
 
-    print("\n--- 8. lazy_debug_tool=true（显式）→ 与默认一致且 bsk_debug 静态注册 ---")
-    explicit = await observe({**base, "lazy_debug_tool": True})
+    print("\n--- 8. lazy_debug_tool=false / true → 均保持 9 个核心静态工具（含 bsk_debug） ---")
+    explicit_false = await observe({**base, "lazy_debug_tool": False})
+    explicit_true = await observe({**base, "lazy_debug_tool": True})
     default = await observe(dict(base))
     record(
-        "8.1 显式 true 与不填的结果一致",
-        explicit == default,
-        f"显式 {sorted(explicit)} / 默认 {sorted(default)}",
+        "8.1 lazy_debug_tool=false 与默认一致且含 bsk_debug",
+        explicit_false == default and "bsk_debug" in explicit_false and len(explicit_false) == 9,
+        f"实际 {len(explicit_false)} 个",
     )
     record(
-        "8.2 显式 true 时 bsk_debug 与 bsk_load_tools 均静态注册",
-        "bsk_debug" in explicit and "bsk_load_tools" in explicit,
-        f"bsk_debug={'在' if 'bsk_debug' in explicit else '不在'}，"
-        f"bsk_load_tools={'在' if 'bsk_load_tools' in explicit else '不在'}",
+        "8.2 lazy_debug_tool=true 与默认一致且含 bsk_debug",
+        explicit_true == default and "bsk_debug" in explicit_true and len(explicit_true) == 9,
+        f"实际 {len(explicit_true)} 个",
     )
 
     failed = [n for n, ok, _ in RESULTS if not ok]
