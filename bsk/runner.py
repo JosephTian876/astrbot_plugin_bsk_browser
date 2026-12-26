@@ -220,8 +220,10 @@ def _try_parse_json(text: str) -> Any | None:
 def _extract_error_fields(data: Any) -> tuple[str, str, str, str]:
     """从错误 JSON 里取出 (code, message, hint, reason)。
 
-    bsk 的错误结构是扁平的 ``{code, message, hint, exit_code, data?}``，
-    没有 error 包装层。但为了兼容未来可能的嵌套，这里两种都试。
+    兼容三种形态：
+    1. 扁平 ``{code, message, hint, exit_code, data?}``；
+    2. 嵌套 ``{error: {code, message, hint, data?}}``（含 ``bsk step`` 失败）；
+    3. ``bsk plan`` 部分失败 ``{ok: false, completed, stopped: {error: {...}, ...}, not_run, post}``。
 
     Args:
         data: 解析后的 JSON，可能是任何类型。
@@ -236,6 +238,13 @@ def _extract_error_fields(data: Any) -> tuple[str, str, str, str]:
     inner = data.get("error")
     if isinstance(inner, dict):
         node = inner
+    elif "code" not in data and "message" not in data and isinstance(data.get("stopped"), dict):
+        stopped = data["stopped"]
+        stopped_err = stopped.get("error")
+        if isinstance(stopped_err, dict):
+            node = stopped_err
+        else:
+            node = stopped
 
     code = node.get("code")
     message = node.get("message")
@@ -245,6 +254,10 @@ def _extract_error_fields(data: Any) -> tuple[str, str, str, str]:
     extra = node.get("data")
     if isinstance(extra, dict):
         reason = str(extra.get("reason") or "")
+    if not reason and isinstance(node.get("reason"), str):
+        reason = node["reason"]
+    if not reason and isinstance(data.get("data"), dict):
+        reason = str(data["data"].get("reason") or "")
 
     return (
         code if isinstance(code, str) else "",
@@ -255,21 +268,38 @@ def _extract_error_fields(data: Any) -> tuple[str, str, str, str]:
 
 
 def _extract_effect_state(data: Any) -> str:
-    """从错误 JSON 的 ``data.effect_state`` 里取出副作用状态（如 ``"unknown"``）。
+    """从错误 JSON 里取出副作用状态（如 ``"unknown"``）。
+
+    兼容标准错误 ``data.effect_state``、``error.data.effect_state``，
+    以及 ``bsk plan`` / ``bsk step`` 结构化失败中的 ``stopped.effect_state``、
+    ``stopped.error.data.effect_state`` 与顶层 ``effect_state``。
 
     单独抽成辅助而不是改 :func:`_extract_error_fields` 的四元组返回值：
     既有调用方与单元测试直接解包四元组，保持签名与返回值完全向后兼容。
     """
     if not isinstance(data, dict):
         return ""
-    node: dict[str, Any] = data
+    candidates: list[Any] = [data.get("effect_state")]
+    extra = data.get("data")
+    if isinstance(extra, dict):
+        candidates.append(extra.get("effect_state"))
     inner = data.get("error")
     if isinstance(inner, dict):
-        node = inner
-    extra = node.get("data")
-    if isinstance(extra, dict):
-        state = extra.get("effect_state")
-        if isinstance(state, str):
+        candidates.append(inner.get("effect_state"))
+        inner_data = inner.get("data")
+        if isinstance(inner_data, dict):
+            candidates.append(inner_data.get("effect_state"))
+    stopped = data.get("stopped")
+    if isinstance(stopped, dict):
+        candidates.append(stopped.get("effect_state"))
+        stopped_err = stopped.get("error")
+        if isinstance(stopped_err, dict):
+            candidates.append(stopped_err.get("effect_state"))
+            se_data = stopped_err.get("data")
+            if isinstance(se_data, dict):
+                candidates.append(se_data.get("effect_state"))
+    for state in candidates:
+        if isinstance(state, str) and state.strip():
             return state.strip().lower()
     return ""
 
@@ -483,6 +513,7 @@ class BskRunner:
             reason=reason,
             stderr=result.stderr,
             effect_state=effect_state,
+            data=result.data if isinstance(result.data, dict) else None,
         )
 
     @staticmethod

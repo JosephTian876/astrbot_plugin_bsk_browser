@@ -95,27 +95,15 @@ __all__ = [
 DEFAULT_ENABLED = True
 """插件总开关。"""
 
-DEFAULT_LEGACY_TOOLS = True
-"""是否同时注册旧版工具（0.1.x 的 8 个单动作工具）。
+DEFAULT_LEGACY_TOOLS = False
+"""是否同时注册旧版兼容工具（含 ``bsk_screenshot`` / ``bsk_close`` / ``bsk_status`` / ``bsk_logs`` / ``bsk_load_tools`` 等）。
 
-默认开启，因为它是**向后兼容开关**：老用户可能已在 prompt、
-工作流或习惯里用着 ``bsk_open``/``bsk_read``/``bsk_act`` 这些名字，
-默认关掉等于静默删掉旧工具。想要更省上下文的用户可以显式关掉。
+自 v0.6.0 起默认关闭（``False``）：v0.4.0 起所有环境诊断、整页与直发聊天截图均已完整整合进
+核心工具（``bsk_session`` / ``bsk_inspect``），默认仅激活 9 个精干静态核心工具，
+零能力损失且每轮节省约 2,500–4,200 字符固定工具定义前缀开销。
 
-**关掉能省多少，取决于旧工具当时注册了几个**（两者共同决定）：
-
-- 默认配置（``legacy_fringe_tools=false``）：只停用常驻的 4 个，
-  每轮约省 1700 字符（实测 google/anthropic/openai = 1631/1739/1803）；
-- 若同时开着 ``legacy_fringe_tools=true``：8 个全停，
-  每轮约省 3600 字符（实测 3572/3752/3864）。
-
-注意：``bsk_evaluate`` 不受本开关影响 —— 它有独立的
-``enable_evaluate``，是高风险工具，语义不同。
-
-本项关掉时会把**全部** 8 个旧工具停掉，包括常用且没有替代品的
-``bsk_status`` / ``bsk_close`` / ``bsk_screenshot`` / ``bsk_logs``。
-只想去掉那 3 个"有新工具等价替代"的罕见工具，请保持本项开启，
-改关 :data:`DEFAULT_LEGACY_FRINGE_TOOLS`。
+仍依赖旧工具名的老用户可在插件配置页一键重新开启 ``legacy_tools``。
+``bsk_evaluate`` 不受本开关影响，仅由独立的 ``enable_evaluate`` 开关控制。
 """
 
 DEFAULT_LEGACY_FRINGE_TOOLS = False

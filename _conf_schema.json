@@ -112,8 +112,8 @@
   "legacy_tools": {
     "description": "同时注册旧版兼容工具",
     "type": "bool",
-    "default": true,
-    "hint": "默认开启以保持老提示词向后兼容。自 v0.4.0 起，环境诊断（status/browsers）已整合进 bsk_session，网页截图发图与整页截图（full_page + send_to_user）已整合进 bsk_inspect；因此关闭本开关不会损失任何功能，还能省下约 1700–3600 字符的固定工具说明开销。改完请重载插件生效。"
+    "default": false,
+    "hint": "v0.6.0 起默认关闭（零功能损失）。自 v0.4.0 起环境诊断（status/browsers）已整合进 bsk_session，整页与直发聊天截图（full_page + send_to_user）已整合进 bsk_inspect；关闭本项后默认仅注册 9 个精干静态核心工具，每轮可节省约 2500–4200 字符固定工具定义开销。若老提示词仍直接引用 bsk_screenshot / bsk_status / bsk_close / bsk_logs / bsk_load_tools，可随时开启并重载插件生效。"
   },
   "legacy_fringe_tools": {
     "description": "注册罕见的旧版工具（bsk_open / bsk_read / bsk_act）",

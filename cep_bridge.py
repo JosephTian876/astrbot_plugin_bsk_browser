@@ -270,7 +270,7 @@ def _read_plugin_version() -> str:
             return match.group(1)[:32]
     except OSError:
         pass
-    return "0.5.1"
+    return "0.6.0"
 
 
 def _sanitize_text(text: Any, *, max_len: int = 180) -> str:

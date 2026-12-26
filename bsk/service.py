@@ -17,8 +17,10 @@ bsk 命令形式全部对照 `_raw-bsk-help.txt` 的真实帮助文本写，不�
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -671,6 +673,7 @@ class BskService(_V040ServiceMixin):
         cursor: str = "",
         max_depth: int | None = None,
         max_tokens: int | None = None,
+        probe_hover: bool = False,
         tab_id: int | None = None,
     ) -> PageObservation:
         """读取当前页面的语义结构（VOM）。
@@ -712,9 +715,10 @@ class BskService(_V040ServiceMixin):
         observation: PageObservation | None = None
         human_active_note = ""
 
-        # 不打断 cursor 分页（翻页中间穿插 sync 会让游标失效）。
+        # 不打断 cursor 分页（翻页中间穿插 sync 会让游标失效）；
+        # 开启 probe_hover 时需真实执行 `bsk observe --probe-hover` 主动探测悬停内容。
         sync_fn = getattr(self.sessions, "sync_cooperation", None)
-        if not cursor and callable(sync_fn):
+        if not cursor and not probe_hover and callable(sync_fn):
             try:
                 sync_data = await sync_fn(
                     session_key,
@@ -753,6 +757,8 @@ class BskService(_V040ServiceMixin):
                 args += ["--max-depth", str(int(max_depth))]
             if max_tokens is not None:
                 args += ["--max-tokens", str(int(max_tokens))]
+            if probe_hover:
+                args.append("--probe-hover")
 
             result = await self.sessions.execute(
                 session_key,
@@ -1263,9 +1269,9 @@ class BskService(_V040ServiceMixin):
         ok, reason = verify_shot(shot)
         warning = "" if ok else f"截图可能不完整：{reason}"
 
-        # 顺手清理旧图，避免磁盘无限增长（失败不影响主流程）。
+        # 顺手清理旧图，避免磁盘无限增长（失败不影响主流程；放到工作线程避免阻塞事件循环）。
         try:
-            removed = cleanup_shots(directory)
+            removed = await asyncio.to_thread(cleanup_shots, directory)
             if removed:
                 self._logger.debug("清理了 %d 张旧截图", removed)
         except Exception as exc:  # noqa: BLE001
@@ -2404,15 +2410,17 @@ class BskService(_V040ServiceMixin):
         limit: int | None = None,
         max_text_chars: int | None = None,
         include_stack: bool = False,
+        level: str = "",
+        include_browser: bool = False,
         tab_id: int | None = None,
     ) -> ConsoleLog:
-        """read_console 的扩展版（多 limit/max_text_chars/include_stack）。
+        """read_console 的扩展版（支持 limit/max_text_chars/include_stack/level/include_browser）。
         既有的 read_console(key, since) 保持不变并委托到本方法。
 
-        命令形式（CLI 报告 §13）::
+        命令形式（bsk 0.7.1）::
 
             bsk console --since <N> --limit <N> --max-text-chars <N>
-                        --include-stack --session <ID> --json
+                        --include-stack --level <L> --include-browser --session <ID> --json
 
         ``--include-stack`` 只有 ``console`` 有（§14 明确 network 没有）。
         """
@@ -2424,6 +2432,10 @@ class BskService(_V040ServiceMixin):
             args += ["--max-text-chars", str(int(max_text_chars))]
         if include_stack:
             args.append("--include-stack")
+        if level:
+            args += ["--level", str(level)]
+        if include_browser:
+            args.append("--include-browser")
         result = await self.sessions.execute(
             session_key,
             lambda sid: self._with_tab_id(["console", *args], tab_id)
@@ -2440,13 +2452,16 @@ class BskService(_V040ServiceMixin):
         since: int = 0,
         limit: int | None = None,
         max_text_chars: int | None = None,
+        failed: bool = False,
+        url: str = "",
         tab_id: int | None = None,
     ) -> ConsoleLog:
-        """read_network 的扩展版。
+        """read_network 的扩展版（支持 failed/url 过滤以大幅减少排查 Token）。
 
-        命令形式（CLI 报告 §14）::
+        命令形式（bsk 0.7.1）::
 
-            bsk network --since <N> --limit <N> --max-text-chars <N> --session <ID> --json
+            bsk network --since <N> --limit <N> --max-text-chars <N>
+                        --failed --url <SUBSTR> --session <ID> --json
 
         ``network`` **没有** ``--include-stack``（§14 的括号注），
         所以本方法也不接受这个参数。
@@ -2457,6 +2472,10 @@ class BskService(_V040ServiceMixin):
             args += ["--limit", str(int(limit))]
         if max_text_chars is not None:
             args += ["--max-text-chars", str(int(max_text_chars))]
+        if failed:
+            args.append("--failed")
+        if url:
+            args += ["--url", str(url)]
         result = await self.sessions.execute(
             session_key,
             lambda sid: self._with_tab_id(["network", *args], tab_id)
@@ -2808,7 +2827,7 @@ class BskService(_V040ServiceMixin):
         max_mb = int(getattr(self.settings, "max_download_mb", 50) or 50)
         ok, warn_msg, byte_size = verify_download_size(final_path, max_mb=max_mb)
         try:
-            cleanup_downloads(data_dir, logger=self._logger)
+            await asyncio.to_thread(cleanup_downloads, data_dir, logger=self._logger)
         except Exception:  # noqa: BLE001
             pass
         if not ok and "超过配置上限" in warn_msg:
@@ -2958,6 +2977,14 @@ class BskService(_V040ServiceMixin):
             if value is None or value is False:
                 continue
             if value == "" and (action, name) not in _EMPTY_VALUE_OK:
+                continue
+            if action == "press" and name == "target":
+                # press 的 --ref 只接受快照引用（@eN / eN）；CSS 选择器必须走 --selector。
+                target_str = str(value).strip()
+                resolved_flag = (
+                    "--ref" if _PRESS_REF_RE.match(target_str) else "--selector"
+                )
+                argv += [resolved_flag, target_str]
                 continue
             if name == "values":
                 for item in value if isinstance(value, (list, tuple)) else [value]:
@@ -3197,31 +3224,28 @@ class BskService(_V040ServiceMixin):
         device: str = "",
         width: int | None = None,
         height: int | None = None,
+        dpr: float | None = None,
         mobile: bool = False,
+        no_mobile: bool = False,
+        ua: str = "",
+        accept_language: str = "",
+        touch: bool = False,
+        no_touch: bool = False,
+        max_touch_points: int | None = None,
         off: bool = False,
         tab_id: int | None = None,
     ) -> dict:
-        """移动设备环境模拟。
+        """移动设备环境模拟（对齐 bsk 0.7.1 全套模拟选项）。
 
-        命令形式（CLI 报告 §9）::
+        命令形式::
 
-            bsk emulate --device <D> --width <W> --height <H> --mobile --off
+            bsk emulate --device <D> --width <W> --height <H> --dpr <R>
+                        --mobile/--no-mobile --ua <UA> --accept-language <LANG>
+                        --touch/--no-touch --max-touch-points <N> --off
                         --session <ID> --json
 
         Note:
-            ``--off`` 在 CLI 报告里写着"**与所有其他选项互斥**"，所以它一旦
-            为真，其余参数一个都不发（互斥校验在上层做，但这一层也不该
-            自己造出非法组合）。
-
-        Note:
-            报告 §9 里还有 ``--dpr`` / ``--ua`` / ``--accept-language`` /
-            ``--touch`` / ``--no-touch`` / ``--max-touch-points`` /
-            ``--no-mobile`` / ``--tab-id``。它们**不在** TOOL-SPEC §1.6 的
-            参数表里，所以本方法不接受更细的开关 —— 少一个旋钮只是少一种
-            玩法，多一个无人校验的旋钮才会出问题。``--tab-id`` 例外，
-            它对所有带标签的命令都有效，但本工具没有"换标签再模拟"的语义，
-            故也不发（模拟总是作用于会话当前的活动标签，与 CLI 报告 §9 的
-            默认值一致）。
+            ``--off`` 与所有其他选项互斥，所以它一旦为真，其余参数一个都不发。
         """
         session_key = self._resolve(key)
 
@@ -3232,11 +3256,23 @@ class BskService(_V040ServiceMixin):
             device_name = self._coerce_device(device)
             if device_name:
                 args += ["--device", device_name]
-            # --width/--height 必须同时给（报告 §9：无 --device 时要求同时给；
-            # 有 device 时给出则表示"手动覆盖预设的单个字段"，所以给了就一起给）。
             args += self._size_args(width, height)
+            if dpr is not None:
+                args += ["--dpr", str(dpr)]
             if mobile:
                 args.append("--mobile")
+            elif no_mobile:
+                args.append("--no-mobile")
+            if ua:
+                args += ["--ua", str(ua)]
+            if accept_language:
+                args += ["--accept-language", str(accept_language)]
+            if touch:
+                args.append("--touch")
+            elif no_touch:
+                args.append("--no-touch")
+            if max_touch_points is not None:
+                args += ["--max-touch-points", str(int(max_touch_points))]
 
         result = await self.sessions.execute(
             session_key,
@@ -3382,7 +3418,7 @@ class BskService(_V040ServiceMixin):
         warning = "" if ok else f"截图可能不完整：{reason}"
 
         try:
-            removed = cleanup_shots(directory)
+            removed = await asyncio.to_thread(cleanup_shots, directory)
             if removed:
                 self._logger.debug("清理了 %d 张旧截图", removed)
         except Exception as exc:  # noqa: BLE001
@@ -3645,6 +3681,8 @@ INTERACT_SPECS: dict[str, _InteractSpec] = {
         ),
     ),
 }
+
+_PRESS_REF_RE = re.compile(r"^@?e\d+$")
 
 # ``fill`` 的 ``--value`` 允许是空串（"清空这个字段"）。
 # 单独一张表而不是在 spec 里加字段：只有它一条有这个需求，加一个只被用到

@@ -25,10 +25,13 @@ from .runner import BskRunner, _subprocess_kwargs
 __all__ = [
     "DaemonSupervisor",
     "check_version_health",
+    "is_protocol_compatible",
+    "parse_protocol_version",
     "parse_semver",
 ]
 
 _SEMVER_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+_PROTO_RE = re.compile(r"(\d+)(?:\.(\d+))?")
 
 
 def parse_semver(text: Any) -> tuple[int, int, int] | None:
@@ -39,6 +42,27 @@ def parse_semver(text: Any) -> tuple[int, int, int] | None:
     if not m:
         return None
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def parse_protocol_version(text: Any) -> tuple[int, int] | None:
+    """从协议版本文本（如 ``"2.1"`` / ``"2"``）解析 ``(major, minor)``。"""
+    if isinstance(text, (int, float)) and not isinstance(text, bool):
+        text = str(text)
+    if not isinstance(text, str) or not text.strip():
+        return None
+    m = _PROTO_RE.search(text.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2) or 0))
+
+
+def is_protocol_compatible(peer_protocol: Any, daemon_protocol: Any) -> bool:
+    """参照官方 DSH 插件规则判断协议主次版本是否兼容（主版本一致，无信息时保守返回 True）。"""
+    peer = parse_protocol_version(peer_protocol)
+    daemon = parse_protocol_version(daemon_protocol)
+    if peer is None or daemon is None:
+        return True
+    return peer[0] == daemon[0]
 
 
 def check_version_health(
@@ -91,10 +115,28 @@ def check_version_health(
 
     mismatch = status_data.get("last_protocol_mismatch")
     if isinstance(mismatch, dict) and mismatch:
+        peer_proto = (
+            mismatch.get("peer_protocol_version")
+            or mismatch.get("client_protocol_version")
+            or "?"
+        )
+        daemon_proto = (
+            mismatch.get("daemon_protocol_version")
+            or mismatch.get("server_protocol_version")
+            or "?"
+        )
+        peer_ver = str(mismatch.get("peer_version") or mismatch.get("client_version") or "").strip()
+        daemon_ver = str(mismatch.get("daemon_version") or mismatch.get("server_version") or "").strip()
+        if peer_ver or daemon_ver:
+            fallback_detail = (
+                f"对端 {peer_ver or '?'}（协议 {peer_proto}） vs daemon {daemon_ver or '?'}（协议 {daemon_proto}）"
+            )
+        else:
+            fallback_detail = f"扩展协议 {peer_proto} vs daemon 协议 {daemon_proto}"
         detail = (
             mismatch.get("message")
             or mismatch.get("reason")
-            or f"扩展协议 {mismatch.get('client_protocol_version') or '?'} vs daemon 协议 {mismatch.get('server_protocol_version') or '?'}"
+            or fallback_detail
         )
         warnings.append(
             f"最近 5 分钟内有浏览器扩展因协议不匹配被拒绝连接：{detail}。"
@@ -143,20 +185,37 @@ class DaemonSupervisor:
         self._daemon_idle = (daemon_idle or "never").strip()
         self._logger = logger or NULL_LOGGER
         self._proc: asyncio.subprocess.Process | None = None
+        self.last_probe_code: str = ""
 
     @property
     def owns_process(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 
     async def _probe_running(self) -> bool:
-        """以 ``BSK_AUTO_START=0`` 探测本机是否已有运行中的 daemon。"""
+        """以 ``BSK_AUTO_START=0`` + ``BSK_BROWSER_WAIT_MS=0`` 非阻塞探测本机是否已有运行中的 daemon。
+
+        若已有外部旧版本 daemon 占据端口并返回 ``version_too_old``，同样视为外部 daemon
+        存在，避免重复拉起冲突前台进程，并记录明确告警提示用户重启/升级 daemon。
+        """
+        self.last_probe_code = ""
         try:
             res = await self._runner.run(
                 ["status", "--json"],
                 timeout=3.0,
-                extra_env={"BSK_AUTO_START": "0"},
+                extra_env={"BSK_AUTO_START": "0", "BSK_BROWSER_WAIT_MS": "0"},
             )
-            return bool(res.ok and isinstance(res.data, dict) and res.data.get("pid"))
+            if res.ok and isinstance(res.data, dict) and res.data.get("pid"):
+                return True
+            if isinstance(res.data, dict):
+                err_code = str(res.data.get("code") or "").strip().lower()
+                if err_code == "version_too_old":
+                    self.last_probe_code = "version_too_old"
+                    self._logger.warning(
+                        "检测到外部运行中的 bsk daemon 协议版本过旧（version_too_old），"
+                        "托管器不会重复拉起冲突进程；请执行 `bsk update --yes` 与 `bsk daemon restart`。"
+                    )
+                    return True
+            return False
         except Exception:  # noqa: BLE001
             return False
 

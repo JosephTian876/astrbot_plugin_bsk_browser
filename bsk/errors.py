@@ -21,6 +21,8 @@ bsk 的退出码有 7 档（0–6，实测确认），错误 JSON 走 stdout 而
 
 from __future__ import annotations
 
+from typing import Any
+
 # --- 退出码（来自 bsk 源码 render_error.rs，实测确认） ---
 
 EXIT_OK = 0
@@ -474,6 +476,7 @@ class BskError(Exception):
         code: str = "",
         exit_code: int = -1,
         reason: str = "",
+        data: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -481,6 +484,7 @@ class BskError(Exception):
         self.code = code
         self.exit_code = exit_code
         self.reason = reason
+        self.data = data
 
     @property
     def retryable(self) -> bool:
@@ -630,6 +634,18 @@ def _timeout_friendly(reason: str, detail: str) -> str:
     return "网页响应太慢，操作超时了。可以稍后重试，或换一个更快的页面。"
 
 
+def _is_windows_job_breakaway_error(detail: str, stderr: str) -> bool:
+    """判断错误是否来自 Windows Job Object 禁止 detached 子进程逃逸（os error 5）。"""
+    combined = f"{detail}\n{stderr}".lower()
+    if "job object" in combined or "breakaway" in combined:
+        return True
+    if "os error 5" in combined and any(
+        kw in combined for kw in ("daemon", "spawn", "start", "access is denied", "拒绝访问")
+    ):
+        return True
+    return False
+
+
 # --- 构造错误的统一入口 ---
 
 
@@ -642,6 +658,7 @@ def classify(
     reason: str = "",
     stderr: str = "",
     effect_state: str = "",
+    data: dict[str, Any] | None = None,
 ) -> BskError:
     """把一次失败的 bsk 调用归类成具体的异常。
 
@@ -663,6 +680,7 @@ def classify(
             code=code,
             exit_code=exit_code,
             reason=reason,
+            data=data,
         )
 
     # 优先级 1.5：明确不可自动重建/重试的协作终态、弹窗挂起、配对门禁或目标不存在。
@@ -673,6 +691,7 @@ def classify(
             code=code,
             exit_code=exit_code,
             reason=reason,
+            data=data,
         )
 
     if reason == "user_moved_tab":
@@ -682,6 +701,7 @@ def classify(
             code=code,
             exit_code=exit_code,
             reason=reason,
+            data=data,
         )
 
     if (
@@ -695,6 +715,7 @@ def classify(
             code=code or CODE_DIALOG_PENDING,
             exit_code=exit_code,
             reason=reason or "dialog_pending",
+            data=data,
         )
 
     if code == CODE_PAIRING_REQUIRED or reason == "local_pairing_required":
@@ -704,6 +725,7 @@ def classify(
             code=code or CODE_PAIRING_REQUIRED,
             exit_code=exit_code,
             reason=reason or "local_pairing_required",
+            data=data,
         )
 
     if code in (
@@ -728,6 +750,7 @@ def classify(
             code=code,
             exit_code=exit_code,
             reason=reason,
+            data=data,
         )
 
     if code == CODE_NO_BROWSER_CONNECTED:
@@ -740,6 +763,7 @@ def classify(
             code=code,
             exit_code=exit_code,
             reason=reason,
+            data=data,
         )
 
     if code in (CODE_BROWSER_AMBIGUOUS, CODE_MULTIPLE_BROWSERS_ONLINE):
@@ -752,6 +776,7 @@ def classify(
             code=code,
             exit_code=exit_code,
             reason=reason,
+            data=data,
         )
 
     if code == CODE_NOT_FOUND and reason in NON_SESSION_NOT_FOUND_REASONS:
@@ -761,6 +786,7 @@ def classify(
             code=code,
             exit_code=exit_code,
             reason=reason,
+            data=data,
         )
 
     # 优先级 2：会话不存在 —— 可自动重建。
@@ -771,6 +797,7 @@ def classify(
             code=code,
             exit_code=exit_code,
             reason=reason,
+            data=data,
         )
 
     # 优先级 3：会话忙 —— 短暂等待后可重试一次。
@@ -781,6 +808,7 @@ def classify(
             code=code or CODE_SESSION_BUSY,
             exit_code=exit_code,
             reason=reason,
+            data=data,
         )
 
     if code == CODE_PERMISSION_DENIED:
@@ -790,6 +818,7 @@ def classify(
             code=code,
             exit_code=exit_code,
             reason=reason,
+            data=data,
         )
 
     # 优先级 3.5：参数错误 / cli_parse_error（bsk 0.7.0 #829，exit 1，绝不归咎 daemon）。
@@ -801,6 +830,22 @@ def classify(
             code=code or CODE_INVALID_PARAMS,
             exit_code=exit_code,
             reason=reason,
+            data=data,
+        )
+
+    # Windows 受限环境 Job Object 禁止 detached 子进程逃逸（os error 5）
+    if _is_windows_job_breakaway_error(detail, stderr):
+        return BskProtocolError(
+            detail,
+            friendly=(
+                "当前 Windows 运行环境禁止 bsk 自动拉起独立后台守护进程（Job Object breakaway / os error 5）。"
+                "请在插件配置中开启「由插件托管前台浏览器后台服务」（manage_daemon=true）并重载插件，"
+                "或升级 bsk 后使用后台守护安装命令（如 `bsk daemon supervisor install`）后重试。"
+            ),
+            code=code,
+            exit_code=exit_code,
+            reason=reason,
+            data=data,
         )
 
     # 优先级 4：按退出码兜底。
@@ -811,6 +856,7 @@ def classify(
             code=code,
             exit_code=exit_code,
             reason=reason,
+            data=data,
         )
 
     if exit_code == EXIT_BROWSER:
@@ -820,6 +866,7 @@ def classify(
             code=code,
             exit_code=exit_code,
             reason=reason,
+            data=data,
         )
 
     if exit_code == EXIT_VERSION or code == CODE_VERSION_TOO_OLD:
@@ -832,6 +879,7 @@ def classify(
             code=code,
             exit_code=exit_code,
             reason=reason,
+            data=data,
         )
 
     if exit_code == EXIT_PROTOCOL:
@@ -842,6 +890,7 @@ def classify(
                 code=code,
                 exit_code=exit_code,
                 reason=reason,
+                data=data,
             )
         return BskProtocolError(
             detail,
@@ -849,6 +898,7 @@ def classify(
             code=code,
             exit_code=exit_code,
             reason=reason,
+            data=data,
         )
 
     # 默认：用户错误（参数写错、实体不存在、已知 reason 等）。
@@ -868,4 +918,5 @@ def classify(
         code=code,
         exit_code=exit_code,
         reason=reason,
+        data=data,
     )

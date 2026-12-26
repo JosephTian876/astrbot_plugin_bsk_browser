@@ -488,7 +488,13 @@ def command_invalidates_tab_context(args: Sequence[str]) -> bool:
     """该命令成功后是否会替换当前文档，从而使该标签页的旧凭证全部失效。"""
     if not args:
         return False
-    return str(args[0]) in ("navigate", "navigate-back", "navigate-forward", "reload")
+    return str(args[0]) in (
+        "navigate",
+        "navigate-back",
+        "navigate-forward",
+        "reload",
+        "open",
+    )
 
 
 def command_invalidates_window_context(args: Sequence[str]) -> bool:
@@ -550,39 +556,58 @@ def attach_coop_flags(
 
 
 def extract_sync_observation(data: Any) -> dict[str, Any] | None:
-    """从 ``cooperate sync`` / ``bsk open`` / ``bsk sync`` / ``bsk plan`` 响应取出内嵌的 VOM 载荷。
+    """从 ``cooperate sync`` / ``bsk open`` / ``bsk sync`` / ``bsk plan`` / ``bsk step`` 响应取出内嵌的 VOM 载荷。
 
-    兼容三种形态：
+    兼容四种形态：
     1. 嵌套 ``observation: {text, ref_count, tab_id, ...}``（``baseline`` 形态）；
-    2. 嵌套 ``sync.observation``（``bsk plan`` / ``bsk step`` 组合返回形态）；
-    3. 顶层 ``vom_diff`` / ``text``（0.7.x 紧凑输出形态）。
+    2. 嵌套 ``post.observation`` / ``post.vom_diff``（``bsk 0.7.1`` ``plan`` / ``step`` 真实返回形态）；
+    3. 嵌套 ``sync.observation`` / ``sync.vom_diff``（历史兼容形态）；
+    4. 顶层 ``vom_diff`` / ``text``（0.7.x 紧凑输出形态）。
     """
     if not isinstance(data, dict):
         return None
+    wrapper: dict[str, Any] | None = None
     obs = data.get("observation")
-    if not isinstance(obs, dict) and isinstance(data.get("sync"), dict):
-        sync_node = data["sync"]
-        obs = sync_node.get("observation")
-        if not isinstance(obs, dict) and isinstance(
-            sync_node.get("vom_diff") or sync_node.get("text"), str
-        ):
-            obs = sync_node
-    if isinstance(obs, dict) and isinstance(obs.get("text"), str):
-        merged = dict(obs)
-        if "tab_id" not in merged and isinstance(data.get("tab_id"), int):
-            merged["tab_id"] = data["tab_id"]
-        if "url" not in merged and isinstance(data.get("url"), str):
-            merged["url"] = data["url"]
-        if "observation_id" not in merged and isinstance(data.get("observation_id"), str):
-            merged["observation_id"] = data["observation_id"]
-        if "saved_path" not in merged and isinstance(
-            data.get("saved_path") or data.get("saved_full_path"), str
-        ):
-            merged["saved_path"] = data.get("saved_path") or data.get("saved_full_path")
+    if not isinstance(obs, dict):
+        for container_key in ("post", "sync"):
+            node = data.get(container_key)
+            if isinstance(node, dict):
+                wrapper = node
+                candidate = node.get("observation")
+                if isinstance(candidate, dict):
+                    obs = candidate
+                    break
+                if isinstance(node.get("vom_diff"), str) or (
+                    isinstance(node.get("text"), str) and node.get("text")
+                ):
+                    obs = node
+                    break
+
+    def _enrich(payload: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(payload)
+        sources = (wrapper, data) if wrapper is not None else (data,)
+        for src in sources:
+            if "tab_id" not in merged and isinstance(src.get("tab_id"), int):
+                merged["tab_id"] = src["tab_id"]
+            if "url" not in merged and isinstance(src.get("url"), str) and src.get("url"):
+                merged["url"] = src["url"]
+            if "observation_id" not in merged and isinstance(src.get("observation_id"), str) and src.get("observation_id"):
+                merged["observation_id"] = src["observation_id"]
+            if "saved_path" not in merged:
+                sp = src.get("saved_path") or src.get("saved_full_path")
+                if isinstance(sp, str) and sp:
+                    merged["saved_path"] = sp
+        if not isinstance(merged.get("text"), str) and isinstance(merged.get("vom_diff"), str):
+            merged["text"] = merged["vom_diff"]
         return merged
+
+    if isinstance(obs, dict) and (
+        isinstance(obs.get("text"), str) or isinstance(obs.get("vom_diff"), str)
+    ):
+        return _enrich(obs)
     # 0.7.x 紧凑 diff 形态（顶层直接给出 vom_diff 或 text）
     if isinstance(data.get("vom_diff"), str) or (
         isinstance(data.get("text"), str) and data.get("text")
     ):
-        return dict(data)
+        return _enrich(data)
     return None

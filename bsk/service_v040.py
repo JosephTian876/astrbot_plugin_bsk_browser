@@ -17,17 +17,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
+from pathlib import Path
 from typing import Any
 
 from .cooperation import extract_sync_observation
 from .errors import BskError
 from .pages import parse_observation
 from .sandbox import (
+    cleanup_downloads,
+    prepare_diagnostics_path,
+    prepare_download_path,
     prepare_observation_path,
     prepare_trace_dir,
     prepare_video_path,
     resolve_observation_file,
+    verify_download_size,
 )
 
 __all__ = ["_V040ServiceMixin"]
@@ -37,12 +44,88 @@ TIMEOUT_VIDEO = 60.0
 TIMEOUT_RECORD = 120.0
 TIMEOUT_RECIPE = 120.0
 TIMEOUT_ENHANCE = 120.0
+TIMEOUT_DIAGNOSTICS = 30.0
+_CSV_PREVIEW_MAX_LINES = 20
+_CSV_PREVIEW_MAX_CHARS = 2000
 
 
 def _json_compact(value: Any) -> str:
     if isinstance(value, str):
         return value
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _read_csv_preview(path: Path) -> str:
+    """读取导出 CSV 的前若干行用于展示预览（同步辅助，由 ``asyncio.to_thread`` 调度）。"""
+    if not path.is_file():
+        return ""
+    try:
+        lines: list[str] = []
+        total_chars = 0
+        with path.open("r", encoding="utf-8", errors="replace") as fp:
+            for idx, line in enumerate(fp):
+                if idx >= _CSV_PREVIEW_MAX_LINES:
+                    break
+                text = line.rstrip("\r\n")
+                if total_chars + len(text) > _CSV_PREVIEW_MAX_CHARS:
+                    remain = max(0, _CSV_PREVIEW_MAX_CHARS - total_chars)
+                    if remain > 0:
+                        lines.append(text[:remain] + "…")
+                    break
+                lines.append(text)
+                total_chars += len(text) + 1
+        return "\n".join(lines)
+    except OSError:
+        return ""
+
+
+def _post_container(data: dict[str, Any]) -> dict[str, Any]:
+    """从 plan/step 返回中优先取 ``post`` 容器，向下兼容 ``sync`` 容器。"""
+    if isinstance(data.get("post"), dict):
+        return data["post"]
+    if isinstance(data.get("sync"), dict):
+        return data["sync"]
+    return {}
+
+
+def _extract_structured_effect_state(data: dict[str, Any]) -> str:
+    """从 plan/step 结构化失败 JSON 里提取规范化的 ``effect_state``。"""
+    candidates: list[Any] = [data.get("effect_state")]
+    stopped = data.get("stopped")
+    if isinstance(stopped, dict):
+        candidates.append(stopped.get("effect_state"))
+        err = stopped.get("error")
+        if isinstance(err, dict):
+            candidates.append(err.get("effect_state"))
+            if isinstance(err.get("data"), dict):
+                candidates.append(err["data"].get("effect_state"))
+    err = data.get("error")
+    if isinstance(err, dict):
+        candidates.append(err.get("effect_state"))
+        if isinstance(err.get("data"), dict):
+            candidates.append(err["data"].get("effect_state"))
+    for item in candidates:
+        if isinstance(item, str) and item.strip():
+            return item.strip().lower()
+    return ""
+
+
+def _extract_structured_hint(data: dict[str, Any]) -> str:
+    """从 plan/step 结构化失败 JSON 里提取上游 ``hint``（PR #944）。"""
+    candidates: list[Any] = [data.get("hint")]
+    stopped = data.get("stopped")
+    if isinstance(stopped, dict):
+        candidates.append(stopped.get("hint"))
+        err = stopped.get("error")
+        if isinstance(err, dict):
+            candidates.append(err.get("hint"))
+    err = data.get("error")
+    if isinstance(err, dict):
+        candidates.append(err.get("hint"))
+    for item in candidates:
+        if isinstance(item, str) and item.strip():
+            return item.strip()
+    return ""
 
 
 class _V040ServiceMixin:
@@ -75,6 +158,85 @@ class _V040ServiceMixin:
         if supervisor is None:
             return False
         return await supervisor.ensure_started()
+
+    async def supports_diagnostics_export(self) -> bool:
+        """按进程缓存探测当前 ``bsk`` 是否支持 ``bsk diagnostics export``（PR #837 / >= 0.7.2）。"""
+        cached = getattr(self, "_cached_supports_diagnostics", None)
+        if isinstance(cached, bool):
+            return cached
+        try:
+            res = await self.runner.run(["diagnostics", "--help"], timeout=5.0, expect_json=False)
+            supported = bool(res.ok and "export" in (res.stdout or "").lower())
+        except Exception:  # noqa: BLE001
+            supported = False
+        self._cached_supports_diagnostics = supported
+        return supported
+
+    async def export_diagnostics(self, *, filename: str = "") -> dict[str, Any]:
+        """导出自动脱敏的 bsk 诊断包到插件安全目录 ``<data_dir>/diagnostics/``。
+
+        旧版 ``bsk 0.7.1`` 尚未合入 ``diagnostics export`` 时，给出清晰的升级引导。
+        """
+        if not await self.supports_diagnostics_export():
+            cli_ver = await self.cli_version()
+            ver_label = cli_ver or "当前版本"
+            raise BskError(
+                f"bsk diagnostics export 不受支持（{ver_label}）",
+                friendly=(
+                    f"当前本机 bsk（{ver_label}）尚不支持 `bsk diagnostics export` 脱敏诊断包导出"
+                    "（该能力需要 bsk >= 0.7.2）。请在终端执行 `bsk update --yes` 升级后重试，"
+                    '或先用 bsk_session(action="status") 查看当前环境体检。'
+                ),
+                code="unsupported_feature",
+                reason="unsupported_feature",
+            )
+        data_dir = getattr(self.settings, "data_dir", "") or ""
+        out_path = prepare_diagnostics_path(filename, data_dir=data_dir, logger=self._logger)
+        result = await self.runner.run_or_raise(
+            ["diagnostics", "export", "--output", str(out_path), "--json"],
+            timeout=self._timeout(TIMEOUT_DIAGNOSTICS),
+        )
+        return {
+            "supported": True,
+            "path": str(out_path),
+            "data": result.data,
+        }
+
+    async def supports_record_capture_network(self) -> bool:
+        """按进程缓存探测当前 ``bsk`` 是否支持 ``bsk record start --capture-network``（PR #728）。"""
+        cached = getattr(self, "_cached_supports_record_capture_network", None)
+        if isinstance(cached, bool):
+            return cached
+        try:
+            res = await self.runner.run(["record", "start", "--help"], timeout=5.0, expect_json=False)
+            supported = bool(res.ok and "--capture-network" in (res.stdout or ""))
+        except Exception:  # noqa: BLE001
+            supported = False
+        self._cached_supports_record_capture_network = supported
+        return supported
+
+    async def wait_cooperation(
+        self,
+        key: str,
+        *,
+        tab_id: int | None = None,
+        timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """等待用户交还标签页控制权（``bsk cooperate wait``）。"""
+        session_key = self._resolve(key)
+        data = await self.sessions.wait_cooperation(
+            session_key,
+            tab_id=tab_id,
+            timeout_ms=timeout_ms,
+        )
+        obs_raw = extract_sync_observation(data)
+        observation = parse_observation(obs_raw) if obs_raw is not None else None
+        return {
+            "session": self._session_field(session_key),
+            "tab_id": self._payload_tab_id(data),
+            "observation": observation,
+            "raw": data,
+        }
 
     async def browsers_info(self) -> list[dict[str, Any]]:
         """返回已连接浏览器的完整诊断信息列表。"""
@@ -296,6 +458,16 @@ class _V040ServiceMixin:
         context_lines: int | None = None,
     ) -> dict[str, Any]:
         """执行多步原子计划（``bsk plan --steps ...``），遇错即停并返回同步后状态。"""
+        if expect:
+            raise BskError(
+                "bsk plan 不支持顶层 --expect",
+                friendly=(
+                    "bsk_plan(action=\"run\") 不支持顶层 expect（bsk CLI 会拒绝计划级 --expect）："
+                    "请把 expect 条件放进 steps 数组中需要保护的具体步骤对象内，"
+                    "或改用 bsk_plan(action=\"step\") 执行单步断言。"
+                ),
+                code="invalid_params",
+            )
         session_key = self._resolve(key)
         args: list[str] = [
             "plan",
@@ -309,8 +481,6 @@ class _V040ServiceMixin:
             args += ["--wait-timeout-ms", str(int(wait_timeout_ms))]
         if max_tokens is not None:
             args += ["--max-tokens", str(int(max_tokens))]
-        if expect:
-            args += ["--expect", _json_compact(expect)]
         for mt in match_text or []:
             if str(mt).strip():
                 args += ["--match-text", str(mt)]
@@ -329,22 +499,94 @@ class _V040ServiceMixin:
             saved_path = str(jailed)
             args += ["--save-full", saved_path]
 
-        result = await self.sessions.execute(
-            session_key,
-            lambda sid: self._with_tab_id(args, tab_id) + ["--session", sid, "--json"],
-            timeout=self._timeout(TIMEOUT_PLAN),
-            allow_uncertain=False,
-        )
+        try:
+            result = await self.sessions.execute(
+                session_key,
+                lambda sid: self._with_tab_id(args, tab_id) + ["--session", sid, "--json"],
+                timeout=self._timeout(TIMEOUT_PLAN),
+                allow_uncertain=False,
+            )
+        except BskError as exc:
+            raw_fail = exc.data if isinstance(exc.data, dict) else None
+            if raw_fail is not None and (
+                isinstance(raw_fail.get("stopped"), dict)
+                or "not_run" in raw_fail
+                or raw_fail.get("phase") == "action"
+            ):
+                effect_state = _extract_structured_effect_state(raw_fail)
+                if effect_state == "unknown":
+                    mark_fn = getattr(self.sessions, "mark_uncertain", None)
+                    if callable(mark_fn):
+                        mark_fn(session_key, f"bsk plan 中断且副作用未知：{exc.message}")
+                post = _post_container(raw_fail)
+                obs_raw = extract_sync_observation(raw_fail)
+                observation = parse_observation(obs_raw) if obs_raw is not None else None
+                return {
+                    "ok": False,
+                    "partial_failure": True,
+                    "session": self._session_field(session_key),
+                    "tab_id": self._payload_tab_id(post) or self._payload_tab_id(raw_fail),
+                    "url": str(
+                        post.get("url")
+                        or raw_fail.get("url")
+                        or (observation.url if observation else "")
+                    ),
+                    "steps_count": len(steps),
+                    "completed": raw_fail.get("completed", 0),
+                    "total": raw_fail.get("total", len(steps)),
+                    "stopped": raw_fail.get("stopped"),
+                    "not_run": raw_fail.get("not_run") or [],
+                    "effect_state": effect_state,
+                    "uncertain": effect_state == "unknown",
+                    "error_friendly": exc.friendly,
+                    "hint": _extract_structured_hint(raw_fail),
+                    "observation": observation,
+                    "unchanged": bool(
+                        post.get("unchanged")
+                        or raw_fail.get("unchanged")
+                        or str(post.get("kind") or "").lower() == "unchanged"
+                    ),
+                    "saved_path": saved_path
+                    or str(
+                        post.get("saved_path")
+                        or post.get("saved_full_path")
+                        or raw_fail.get("saved_path")
+                        or ""
+                    ),
+                    "raw": raw_fail,
+                }
+            raise
+
         data = result.data if isinstance(result.data, dict) else {}
+        post = _post_container(data)
         obs_raw = extract_sync_observation(data)
         observation = parse_observation(obs_raw) if obs_raw is not None else None
         return {
+            "ok": True,
+            "partial_failure": False,
             "session": self._session_field(session_key),
-            "tab_id": self._payload_tab_id(data),
+            "tab_id": self._payload_tab_id(post) or self._payload_tab_id(data),
+            "url": str(
+                post.get("url")
+                or data.get("url")
+                or (observation.url if observation else "")
+            ),
             "steps_count": len(steps),
+            "completed": data.get("completed", len(steps)),
+            "total": data.get("total", len(steps)),
             "observation": observation,
-            "unchanged": bool(data.get("unchanged")),
-            "saved_path": saved_path or str(data.get("saved_path") or ""),
+            "unchanged": bool(
+                post.get("unchanged")
+                or data.get("unchanged")
+                or str(post.get("kind") or "").lower() == "unchanged"
+            ),
+            "saved_path": saved_path
+            or str(
+                post.get("saved_path")
+                or post.get("saved_full_path")
+                or data.get("saved_path")
+                or ""
+            ),
             "raw": data,
         }
 
@@ -396,21 +638,94 @@ class _V040ServiceMixin:
             saved_path = str(jailed)
             args += ["--save-full", saved_path]
 
-        result = await self.sessions.execute(
-            session_key,
-            lambda sid: self._with_tab_id(args, tab_id) + ["--session", sid, "--json"],
-            timeout=self._timeout(45.0),
-            allow_uncertain=False,
-        )
+        try:
+            result = await self.sessions.execute(
+                session_key,
+                lambda sid: self._with_tab_id(args, tab_id) + ["--session", sid, "--json"],
+                timeout=self._timeout(45.0),
+                allow_uncertain=False,
+            )
+        except BskError as exc:
+            raw_fail = exc.data if isinstance(exc.data, dict) else None
+            if raw_fail is not None and (
+                isinstance(raw_fail.get("stopped"), dict)
+                or raw_fail.get("phase") == "action"
+                or isinstance(raw_fail.get("post"), dict)
+            ):
+                effect_state = _extract_structured_effect_state(raw_fail)
+                if effect_state == "unknown":
+                    mark_fn = getattr(self.sessions, "mark_uncertain", None)
+                    if callable(mark_fn):
+                        mark_fn(session_key, f"bsk step 失败且副作用未知：{exc.message}")
+                post = _post_container(raw_fail)
+                obs_raw = extract_sync_observation(raw_fail)
+                observation = parse_observation(obs_raw) if obs_raw is not None else None
+                return {
+                    "ok": False,
+                    "partial_failure": True,
+                    "session": self._session_field(session_key),
+                    "tab_id": self._payload_tab_id(post) or self._payload_tab_id(raw_fail),
+                    "url": str(
+                        post.get("url")
+                        or raw_fail.get("url")
+                        or (observation.url if observation else "")
+                    ),
+                    "step_action": step_action,
+                    "stopped": raw_fail.get("stopped") or {
+                        "action": step_action,
+                        "phase": raw_fail.get("phase") or "action",
+                        "effect_state": effect_state,
+                        "error": raw_fail.get("error"),
+                    },
+                    "effect_state": effect_state,
+                    "uncertain": effect_state == "unknown",
+                    "error_friendly": exc.friendly,
+                    "hint": _extract_structured_hint(raw_fail),
+                    "observation": observation,
+                    "unchanged": bool(
+                        post.get("unchanged")
+                        or raw_fail.get("unchanged")
+                        or str(post.get("kind") or "").lower() == "unchanged"
+                    ),
+                    "saved_path": saved_path
+                    or str(
+                        post.get("saved_path")
+                        or post.get("saved_full_path")
+                        or raw_fail.get("saved_path")
+                        or ""
+                    ),
+                    "raw": raw_fail,
+                }
+            raise
+
         data = result.data if isinstance(result.data, dict) else {}
+        post = _post_container(data)
         obs_raw = extract_sync_observation(data)
         observation = parse_observation(obs_raw) if obs_raw is not None else None
         return {
+            "ok": True,
+            "partial_failure": False,
             "session": self._session_field(session_key),
-            "tab_id": self._payload_tab_id(data),
+            "tab_id": self._payload_tab_id(post) or self._payload_tab_id(data),
+            "url": str(
+                post.get("url")
+                or data.get("url")
+                or (observation.url if observation else "")
+            ),
             "step_action": step_action,
             "observation": observation,
-            "saved_path": saved_path or str(data.get("saved_path") or ""),
+            "unchanged": bool(
+                post.get("unchanged")
+                or data.get("unchanged")
+                or str(post.get("kind") or "").lower() == "unchanged"
+            ),
+            "saved_path": saved_path
+            or str(
+                post.get("saved_path")
+                or post.get("saved_full_path")
+                or data.get("saved_path")
+                or ""
+            ),
             "raw": data,
         }
 
@@ -475,6 +790,9 @@ class _V040ServiceMixin:
         max_bytes: int | None = None,
         timeout_ms: int | None = None,
         output_format: str = "",
+        csv_safe: bool = False,
+        overwrite: bool = False,
+        filename: str = "",
         full: bool = False,
         tab_id: int | None = None,
     ) -> dict[str, Any]:
@@ -502,6 +820,34 @@ class _V040ServiceMixin:
             args += ["--timeout-ms", str(int(timeout_ms))]
         if output_format:
             args += ["--format", str(output_format)]
+
+        csv_out_path: Path | None = None
+        data_dir = getattr(self.settings, "data_dir", "") or ""
+        if str(output_format).strip().lower() == "csv":
+            raw_csv_name = (
+                filename.strip()
+                if filename and filename.strip()
+                else f"extract-{extract_action}-{int(time.time() * 1000)}.csv"
+            )
+            if not raw_csv_name.lower().endswith(".csv"):
+                raw_csv_name = f"{raw_csv_name}.csv"
+            csv_out_path = prepare_download_path(
+                raw_csv_name,
+                session_key=session_key,
+                data_dir=data_dir,
+                logger=self._logger,
+            )
+            args += ["--out", str(csv_out_path)]
+            if csv_safe:
+                args.append("--csv-safe")
+            if overwrite:
+                args.append("--overwrite")
+        else:
+            if csv_safe:
+                args.append("--csv-safe")
+            if overwrite:
+                args.append("--overwrite")
+
         if full:
             args.append("--full")
 
@@ -511,11 +857,21 @@ class _V040ServiceMixin:
             timeout=self._timeout(20.0),
             allow_uncertain=True,
         )
-        return {
+        out: dict[str, Any] = {
             "session": self._session_field(session_key),
             "extract_action": extract_action,
             "data": result.data,
         }
+        if csv_out_path is not None:
+            preview = await asyncio.to_thread(_read_csv_preview, csv_out_path)
+            try:
+                await asyncio.to_thread(cleanup_downloads, data_dir, logger=self._logger)
+            except Exception:  # noqa: BLE001
+                pass
+            out["output_format"] = "csv"
+            out["path"] = str(csv_out_path)
+            out["preview"] = preview
+        return out
 
     async def view_observation(
         self,
@@ -601,8 +957,14 @@ class _V040ServiceMixin:
         *,
         operation_id: str,
         wait_ms: int | None = None,
+        filename: str = "",
+        overwrite: bool = False,
     ) -> dict[str, Any]:
-        """取回或取消被原生弹窗挂起的原始操作（``bsk operation await|cancel``）。"""
+        """取回或取消被原生弹窗挂起的原始操作（``bsk operation await|cancel``）。
+
+        当被挂起的原操作是一次网页下载时，传入 ``filename`` 可将保留的下载字节
+        安全落盘到插件沙箱下载目录（``--out`` + 可选 ``--overwrite``），无需重复点击下载。
+        """
         session_key = self._resolve(key)
         if not operation_id:
             raise BskError(
@@ -613,6 +975,26 @@ class _V040ServiceMixin:
         args: list[str] = ["operation", str(op_action), str(operation_id)]
         if op_action == "await" and wait_ms is not None:
             args += ["--wait-ms", str(int(wait_ms))]
+
+        out_path: Path | None = None
+        data_dir = getattr(self.settings, "data_dir", "") or ""
+        if op_action == "await" and filename:
+            if not getattr(self.settings, "enable_download", True):
+                raise BskError(
+                    "enable_download 已关闭",
+                    friendly="网页下载捕获功能已在插件配置中关闭，无法通过 operation_await 保存下载文件。",
+                    code="permission_denied",
+                    reason="local_file_error",
+                )
+            out_path = prepare_download_path(
+                filename,
+                session_key=session_key,
+                data_dir=data_dir,
+                logger=self._logger,
+            )
+            args += ["--out", str(out_path)]
+            if overwrite:
+                args.append("--overwrite")
 
         timeout = (
             self._wait_timeout(int(wait_ms))
@@ -625,12 +1007,33 @@ class _V040ServiceMixin:
             timeout=timeout,
             allow_uncertain=True,
         )
-        return {
+        out: dict[str, Any] = {
             "session": self._session_field(session_key),
             "op_action": op_action,
             "operation_id": operation_id,
             "data": result.data,
         }
+        if out_path is not None:
+            data = result.data if isinstance(result.data, dict) else {}
+            final_path = str(data.get("path") or out_path)
+            max_mb = int(getattr(self.settings, "max_download_mb", 50) or 50)
+            ok, warn_msg, byte_size = verify_download_size(final_path, max_mb=max_mb)
+            try:
+                await asyncio.to_thread(cleanup_downloads, data_dir, logger=self._logger)
+            except Exception:  # noqa: BLE001
+                pass
+            if not ok and "超过配置上限" in warn_msg:
+                raise BskError(
+                    warn_msg,
+                    friendly=warn_msg,
+                    code="download_too_large",
+                    reason="local_file_error",
+                )
+            out["path"] = final_path
+            out["byte_size"] = byte_size
+            if warn_msg:
+                out["warning"] = warn_msg
+        return out
 
     # ------------------------------------------------------------------
     # bsk_ledger：Intent WAL 查看与人工核销
@@ -882,6 +1285,7 @@ class _V040ServiceMixin:
         purpose: str = "",
         max_page_tokens: int | None = None,
         redact_values: bool = False,
+        capture_network: bool = False,
         output_name: str = "",
     ) -> dict[str, Any]:
         """用户操作语义录制（``bsk record``，受 ``enable_record`` 门控）。"""
@@ -898,6 +1302,20 @@ class _V040ServiceMixin:
 
         args: list[str] = ["record", str(record_action), "--output", str(out_dir)]
         if record_action == "start":
+            if capture_network:
+                if not await self.supports_record_capture_network():
+                    cli_ver = await self.cli_version()
+                    ver_label = cli_ver or "当前版本"
+                    raise BskError(
+                        f"bsk record start --capture-network 不受支持（{ver_label}）",
+                        friendly=(
+                            f"当前本机 bsk（{ver_label}）尚不支持录制关联网络请求（--capture-network，需要 bsk >= 0.7.2）。"
+                            "请去掉 capture_network 或执行 `bsk update --yes` 升级后重试。"
+                        ),
+                        code="unsupported_feature",
+                        reason="unsupported_feature",
+                    )
+                args.append("--capture-network")
             if target_browser:
                 args += ["--browser", target_browser]
             if tab_id is not None:

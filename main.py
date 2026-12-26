@@ -70,24 +70,13 @@ LOGS_LABELS: dict[str, str] = {
     "network": "网络请求",
 }
 
-# 8 个旧工具的名字，按用途分成两组。``legacy_tools=false`` 时两组一起停用
-# （见 ``_deactivate_legacy_tools``）；``legacy_tools=true`` 且
-# ``legacy_fringe_tools=false`` 时只停用 fringe 那一组。
+# 8 个旧工具的名字，按用途分成两组。``legacy_tools=false``（v0.6.0 起默认值）时
+# 旧工具组与只读引导工具 ``bsk_load_tools`` 一起停用（见 ``_sync_tool_active_states``）；
+# ``legacy_tools=true`` 且 ``legacy_fringe_tools=false`` 时只停用 fringe 那一组。
 #
-# 分组依据是"有没有等价的新工具"，以及"日常用不用得上"：
-#
-# - core：常用且**没有**等价替代的 4 个。``bsk_status`` 是本插件唯一的诊断入口；
-#   ``bsk_close`` 关会话；``bsk_screenshot`` 是**唯一能把图片直接发给用户**的截图
-#   （``bsk_inspect`` 的 screenshot 返回的是文件路径，模型看不到图）；
-#   ``bsk_logs`` 读控制台/网络日志。
-# - fringe：都有等价新工具，只是名字不同（``bsk_open`` → ``bsk_page``/``bsk_session``、
-#   ``bsk_read`` → ``bsk_inspect``、``bsk_act`` → ``bsk_interact``），所以默认不注册，
-#   省下约 1900 字符的固定 prompt 开销（实测三格式 1941/2013/2061 取最小值）；
-#   仍在用旧名字的用户可以打开配置项找回它们。
-#
-# ``bsk_evaluate`` 在两个元组的**并集**里，但停用时会被跳过：它是**独立的高危开关**
-# （``enable_evaluate``），把它绑到 ``legacy_tools``/``legacy_fringe_tools`` 上会让
-# 用户误以为"关掉旧工具"就等于"关掉执行脚本"，而实际上它是被另一项控制的。
+# ``bsk_evaluate`` 不绑定到 ``legacy_tools``/``legacy_fringe_tools``，它仅由独立的
+# 高危开关 ``enable_evaluate`` 决定：关闭时在启动期静态置 ``active=False``，同时
+# 保留运行时 ``_evaluate_denied`` 作为纵深防线。
 LEGACY_CORE_TOOL_NAMES: tuple[str, ...] = (
     "bsk_screenshot",
     "bsk_close",
@@ -100,6 +89,8 @@ LEGACY_FRINGE_TOOL_NAMES: tuple[str, ...] = (
     "bsk_read",
     "bsk_act",
 )
+
+LEGACY_GUIDE_TOOL_NAMES: tuple[str, ...] = ("bsk_load_tools",)
 
 LEGACY_TOOL_NAMES: tuple[str, ...] = (
     "bsk_open",
@@ -114,31 +105,24 @@ LEGACY_TOOL_NAMES: tuple[str, ...] = (
 """8 个旧工具的完整名单（= core + fringe + ``bsk_evaluate``），顺序与定义先后一致。
 
 保留它是为了不破坏既有引用（文档、其它检查脚本按这 8 个名字核对注册数）。
-运行时真正用来决定停用哪一组的是 :data:`LEGACY_CORE_TOOL_NAMES` 与
-:data:`LEGACY_FRINGE_TOOL_NAMES`。
+运行时由 :meth:`BskBrowserPlugin._disabled_tool_names` 统一决定每个工具的启停状态。
 """
 
-# 8 个新工具的名字（schema 来自 ``bsk/tools.py`` 的 ``TOOL_SCHEMAS``）。
-#
-# ``bsk_debug`` 是从 ``bsk_inspect`` 里拆出来的：它独占的 23 个调试参数约占
-# 3260 字符，而日常读页面（observe/snapshot/html/screenshot/console/network）
-# 用不到它们。拆开后每轮对话只为用得上的那一半付 token。
-#
-# ``bsk_load_tools`` 是第 8 个、也是唯一一个**不操作浏览器**的新工具：它只负责
-# 把 ``bsk_debug`` 按需加进当前这一轮请求（见 ``_run_load_tools``）。
-# 它自己必须在工具列表里**常驻**，否则按需加载无从发起。
-NEW_TOOL_NAMES: tuple[str, ...] = (
+# 9 个精干静态核心工具（v0.6.0 默认仅激活这 9 个，比官方 bsk mcp 的 11 个更精简，
+# 100% 启动期静态注册、零轮中工具列表变动、完整保护 LLM KV 前缀缓存）。
+CORE_TOOL_NAMES: tuple[str, ...] = (
     "bsk_session",
     "bsk_page",
     "bsk_inspect",
     "bsk_plan",
     "bsk_ledger",
     "bsk_debug",
-    "bsk_load_tools",
     "bsk_interact",
     "bsk_tabs",
     "bsk_assist",
 )
+
+NEW_TOOL_NAMES: tuple[str, ...] = CORE_TOOL_NAMES
 
 # 选配静态扩展工具：均在启动期静态注册（绝不轮中改写 req.func_tool，100% 保护 KV 缓存）；
 # 当对应配置开关为 false（默认）时在 initialize() 置 active=False，不占模型工具前缀。
@@ -149,6 +133,14 @@ OPTIN_TOOL_CONFIG_MAP: dict[str, str] = {
 }
 
 OPTIN_TOOL_NAMES: tuple[str, ...] = tuple(OPTIN_TOOL_CONFIG_MAP)
+
+ALL_TOOL_NAMES: tuple[str, ...] = (
+    *CORE_TOOL_NAMES,
+    *LEGACY_GUIDE_TOOL_NAMES,
+    *OPTIN_TOOL_NAMES,
+    *LEGACY_TOOL_NAMES,
+)
+"""本插件注册的全部 21 个工具名。``enabled=false`` 时全部置为 ``active=False``。"""
 
 # ``bsk_debug`` 的历史懒加载分组清单。
 #
@@ -348,6 +340,14 @@ def _next_since(cursor: int, log: ConsoleLog) -> int:
     return cursor_next
 
 
+def _on_astrbot_loaded_hook():
+    """安全获取 ``@filter.on_astrbot_loaded()`` 装饰器，兼容最小测试桩。"""
+    hook = getattr(filter, "on_astrbot_loaded", None)
+    if callable(hook):
+        return hook()
+    return lambda fn: fn
+
+
 # 这里刻意不加 ``@register(...)`` 装饰器。
 #
 # AstrBot 的 ``register_star`` 自 v3.5.19 起已废弃（框架源码里标着 [DEPRECATED]），
@@ -408,6 +408,8 @@ class BskBrowserPlugin(Star):
         )
 
         self._reap_task: asyncio.Task[None] | None = None
+        self._post_init_sync_task: asyncio.Task[None] | None = None
+        self._deactivated_by_plugin: set[str] = set()
         self._closed = False
         self._tools_configured = False
         self._cep_bridge = BskCepBridge(self, logger=astrbot_logger)
@@ -525,7 +527,9 @@ class BskBrowserPlugin(Star):
         self._cep_bridge.bind_from_context()
 
         if not self.settings.enabled:
-            astrbot_logger.info("[bsk_browser] 插件已在配置中停用，不会注册任何浏览器操作。")
+            self._sync_tool_active_states()
+            self._schedule_post_init_tool_sync()
+            astrbot_logger.info("[bsk_browser] 插件已在配置中停用，已停用全部浏览器操作工具。")
             return
 
         if not self.settings.admin_only:
@@ -572,25 +576,11 @@ class BskBrowserPlugin(Star):
         # 在构造时对 parameters 做的是**快照**，不是实时视图。
         self._apply_tool_schemas()
 
-        # 旧工具分两级开关：
-        #
-        # - ``legacy_tools=false``：8 个旧工具全部停用（只剩 8 个新工具 +
-        #   ``bsk_evaluate`` 若它自己的开关也开着）。默认 true：老用户升级无感
-        #   —— 若默认 false，等于**静默删掉** 8 个工具。
-        # - ``legacy_tools=true`` 且 ``legacy_fringe_tools=false``（后者的默认值）：
-        #   只停用有等价新工具的那 3 个（``bsk_open``/``bsk_read``/``bsk_act``），
-        #   常用且无替代品的 4 个继续注册。这样用户不必"全开或全关"。
-        #
-        # ``bsk_evaluate`` 不进任何一组，它只由 ``enable_evaluate`` 决定 —— 见
-        # ``_deactivate_legacy_tools`` 里的跳过分支。
-        if not self.settings.legacy_tools:
-            self._deactivate_legacy_tools()
-        elif not self.settings.legacy_fringe_tools:
-            self._deactivate_legacy_tools(fringe_only=True)
-
-        # 选配静态扩展工具（bsk_video / bsk_record / bsk_recipe）仅在对应开关开启时激活；
-        # 均于启动期一次性静态决定，绝不在对话中途改写 req.func_tool（保护 KV 缓存）。
-        self._deactivate_disabled_optin_tools()
+        # 统一静态启停全部 21 个工具（9 个精干核心工具默认启用；旧工具与 bsk_load_tools
+        # 受 legacy_tools / legacy_fringe_tools 控制；bsk_evaluate 受 enable_evaluate 控制；
+        # 3 个选配扩展工具受各自开关控制），并防 AstrBot star_manager 启动收尾覆写复活。
+        self._sync_tool_active_states()
+        self._schedule_post_init_tool_sync()
         self._tools_configured = True
 
         # 自 v0.3.3 起，bsk_debug 始终在启动期保持静态注册（active=True），
@@ -604,6 +594,18 @@ class BskBrowserPlugin(Star):
             self.settings.max_sessions,
             self.settings.admin_only,
         )
+
+    @_on_astrbot_loaded_hook()
+    async def on_astrbot_loaded(self) -> None:
+        """AstrBot 启动期 ``star_manager.load()`` 全部收尾完成后再次对齐工具启停状态。
+
+        背景：AstrBot 在所有插件 ``initialize()`` 执行完后，会在 ``star_manager.load()``
+        末尾重放全局工具资源配置（可能把插件配置关闭的工具重新置回 ``active=True``）。
+        在此生命周期钩子中再执行一次静态对齐（绝不改动轮中 ``req.func_tool``），
+        确保禁用/旧版/高危未启用工具绝不泄漏进 ``offered_tools``。
+        """
+        if not self._closed:
+            self._sync_tool_active_states()
 
     # ------------------------------------------------------------------
     # 工具注册后的接线（schema 覆写 + 旧工具开关）
@@ -676,42 +678,86 @@ class BskBrowserPlugin(Star):
                     name,
                 )
 
-    def _deactivate_legacy_tools(self, *, fringe_only: bool = False) -> None:
-        """停用旧工具（``bsk_evaluate`` 除外，它有自己的开关）。
+    def _disabled_tool_names(self) -> set[str]:
+        """根据当前配置计算应静态停用（``active=False``）的本插件工具名集合。"""
+        if not self.settings.enabled:
+            return set(ALL_TOOL_NAMES)
+        disabled: set[str] = set()
+        if not self.settings.legacy_tools:
+            disabled.update(LEGACY_CORE_TOOL_NAMES)
+            disabled.update(LEGACY_FRINGE_TOOL_NAMES)
+            disabled.update(LEGACY_GUIDE_TOOL_NAMES)
+        elif not self.settings.legacy_fringe_tools:
+            disabled.update(LEGACY_FRINGE_TOOL_NAMES)
+        if not self.settings.enable_evaluate:
+            disabled.add("bsk_evaluate")
+        for tool_name, cfg_field in OPTIN_TOOL_CONFIG_MAP.items():
+            if not getattr(self.settings, cfg_field, False):
+                disabled.add(tool_name)
+        return disabled
 
-        Args:
-            fringe_only: ``False``（默认）停用**全部** 8 个旧工具
-                （``legacy_tools=false`` 走这条）；``True`` 只停用 fringe 那一组
-                的 3 个（``legacy_tools=true`` 且 ``legacy_fringe_tools=false``
-                走这条），core 那 4 个保持注册。
+    def _sync_tool_active_states(self) -> None:
+        """把 ``llm_tools`` 中本插件工具的 ``active`` 状态与配置对齐。
 
-        为什么直接设 ``tool.active = False`` 而不是调框架的
-        ``deactivate_llm_tool_async``：后者会把这个名字写进**持久化**的
-        ``inactivated_llm_tools``（全局 SharedPreferences）。用户只是临时关掉
-        ``legacy_tools`` 试试，却会在全局配置里留下永久痕迹，卸载插件也带不走
-        ——下次装回来那 8 个工具还是关着的。直接设 ``active`` 只影响本次进程，
-        随插件重载自然恢复。
-
-        Note:
-            两个已知的边界，都已在 ``_conf_schema.json`` 的 hint 里如实写明：
-
-            1. 用户若在 AstrBot WebUI 的「扩展 → 组件」里手动关过某个旧工具，
-               ``star_manager`` 每次加载都会重算
-               ``ft.active = not plugin_disabled and ft.name not in inactivated_llm_tools``
-               —— 那是在本方法**之后**跑的，所以那一项始终优先；
-            2. 本方法只在插件加载时执行一次，改配置需要重新加载插件。
+        不直接调用框架持久化 ``deactivate_llm_tool_async``（避免污染全局
+        ``inactivated_llm_tools`` 导致卸载重装后残留），也不覆盖用户在 WebUI
+        主动关闭的工具（仅恢复此前由本插件自身置为停用的工具）。
         """
         from astrbot.core.provider.register import llm_tools
 
-        names = LEGACY_FRINGE_TOOL_NAMES if fringe_only else LEGACY_TOOL_NAMES
+        disabled = self._disabled_tool_names()
+        for name in disabled:
+            tool = llm_tools.get_func(name)
+            if tool is not None:
+                tool.active = False
+                self._deactivated_by_plugin.add(name)
+
+        for name in list(self._deactivated_by_plugin):
+            if name in disabled:
+                continue
+            tool = llm_tools.get_func(name)
+            if tool is not None:
+                tool.active = True
+            self._deactivated_by_plugin.discard(name)
+
+    def _schedule_post_init_tool_sync(self) -> None:
+        """安排一次轻量、可取消的 post-init 对齐任务，防止单插件热重载时被 star_manager 收尾覆写。"""
+        if self._post_init_sync_task is not None and not self._post_init_sync_task.done():
+            self._post_init_sync_task.cancel()
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._post_init_sync_task = asyncio.create_task(self._post_init_tool_sync())
+
+    async def _post_init_tool_sync(self) -> None:
+        try:
+            for delay in (0.0, 0.15):
+                await asyncio.sleep(delay)
+                if self._closed:
+                    return
+                self._sync_tool_active_states()
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:  # noqa: BLE001
+            astrbot_logger.debug("[bsk_browser] post-init 工具状态对齐出错（忽略）：%r", exc)
+
+    def _deactivate_legacy_tools(self, *, fringe_only: bool = False) -> None:
+        """兼容保留的旧工具停用辅助（新路径统一走 :meth:`_sync_tool_active_states`）。"""
+        from astrbot.core.provider.register import llm_tools
+
+        names = (
+            LEGACY_FRINGE_TOOL_NAMES
+            if fringe_only
+            else (*LEGACY_CORE_TOOL_NAMES, *LEGACY_FRINGE_TOOL_NAMES, *LEGACY_GUIDE_TOOL_NAMES)
+        )
         for name in names:
             if name == "bsk_evaluate":
-                # 它有自己的开关（enable_evaluate）且是独立的高危工具，
-                # 不该跟着"旧工具"一起被关掉，见 LEGACY_TOOL_NAMES 的注释。
                 continue
             tool = llm_tools.get_func(name)
             if tool is not None:
                 tool.active = False
+                self._deactivated_by_plugin.add(name)
 
     def _deactivate_disabled_optin_tools(self) -> None:
         """停用未开启的选配静态扩展工具（bsk_video / bsk_record / bsk_recipe）。"""
@@ -722,6 +768,7 @@ class BskBrowserPlugin(Star):
                 tool = llm_tools.get_func(tool_name)
                 if tool is not None:
                     tool.active = False
+                    self._deactivated_by_plugin.add(tool_name)
 
     def on_companion_cep_ready(self, extension_api: Any) -> bool:
         """CEP v2 零轮询就绪钩子：由陪伴宿主在启动或热重载完成时按鸭子类型触发。"""
@@ -736,19 +783,16 @@ class BskBrowserPlugin(Star):
         else:
             self.service.settings = new_settings
 
-        if new_settings.enabled and not self._closed:
-            if not self._tools_configured:
-                try:
+        if not self._closed:
+            try:
+                if new_settings.enabled and not self._tools_configured:
                     self._apply_tool_schemas()
-                    if not new_settings.legacy_tools:
-                        self._deactivate_legacy_tools()
-                    elif not new_settings.legacy_fringe_tools:
-                        self._deactivate_legacy_tools(fringe_only=True)
-                    self._deactivate_disabled_optin_tools()
                     self._tools_configured = True
-                except Exception as exc:  # noqa: BLE001
-                    astrbot_logger.debug("[bsk_browser] 热启用初始化工具 schema 失败（忽略）：%r", exc)
+                self._sync_tool_active_states()
+            except Exception as exc:  # noqa: BLE001
+                astrbot_logger.debug("[bsk_browser] 热更新对齐工具状态失败（忽略）：%r", exc)
 
+        if new_settings.enabled and not self._closed:
             if self._reap_task is None and new_settings.idle_release_sec > 0:
                 try:
                     asyncio.get_running_loop()
@@ -793,6 +837,14 @@ class BskBrowserPlugin(Star):
         """
         self._closed = True
         self._cep_bridge.unbind()
+
+        if self._post_init_sync_task is not None:
+            self._post_init_sync_task.cancel()
+            try:
+                await self._post_init_sync_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+            self._post_init_sync_task = None
 
         if self._reap_task is not None:
             self._reap_task.cancel()
@@ -1209,6 +1261,23 @@ class BskBrowserPlugin(Star):
             )
             return self._render_sync_payload("已同步页面", res)
 
+        if action == "wait":
+            res = await self.service.wait_cooperation(
+                key,
+                tab_id=args.get("tab_id"),
+                timeout_ms=args.get("timeout_ms"),
+            )
+            return self._render_sync_payload("等待人工交还控制权结果", res)
+
+        if action == "diagnostics":
+            res = await self.service.export_diagnostics(
+                filename=args.get("filename", ""),
+            )
+            lines = [f"已导出脱敏诊断包：{res.get('path') or '(未返回路径)'}"]
+            if res.get("data") is not None:
+                lines.append(self._format_bounded_json(res["data"]))
+            return "\n".join(lines)
+
         if action in (
             "browser_enhance",
             "browser_enhance_status",
@@ -1534,9 +1603,24 @@ class BskBrowserPlugin(Star):
                 max_bytes=args.get("max_bytes"),
                 timeout_ms=args.get("timeout_ms"),
                 output_format=args.get("output_format", ""),
+                csv_safe=bool(args.get("csv_safe", False)),
+                overwrite=bool(args.get("overwrite", False)),
+                filename=args.get("filename", ""),
                 full=args.get("full", False),
                 tab_id=args.get("tab_id"),
             )
+            if res.get("path"):
+                lines = [
+                    f"结构化抽取结果（{args['extract_action']}，CSV 已安全导出）：",
+                    f"导出路径：{res['path']}",
+                ]
+                if res.get("preview"):
+                    lines.append("CSV 预览（前几行）：")
+                    lines.append(str(res["preview"]))
+                if res.get("data") is not None:
+                    lines.append("元数据：")
+                    lines.append(self._format_bounded_json(res["data"]))
+                return "\n".join(lines)
             return self._render_json_payload(
                 f"结构化抽取结果（{args['extract_action']}，无 JS）", res.get("data")
             )
@@ -1568,10 +1652,11 @@ class BskBrowserPlugin(Star):
                 max_tokens=args.get("max_tokens"),
                 compact=args.get("compact", True),
                 save_full=args.get("save_full", ""),
-                expect=args.get("expect"),
                 match_text=args.get("match_text"),
                 context_lines=args.get("context_lines"),
             )
+            if res.get("partial_failure"):
+                return self._render_plan_partial_failure("批量计划中途停止", res)
             return self._render_sync_payload(
                 f"已执行批量计划（共 {res.get('steps_count', 0)} 步）并同步页面", res
             )
@@ -1589,9 +1674,61 @@ class BskBrowserPlugin(Star):
             expect=args.get("expect"),
             policy=args.get("policy", ""),
         )
+        if res.get("partial_failure"):
+            return self._render_plan_partial_failure(
+                f"单步操作（{args['step_action']}）未完成", res
+            )
         return self._render_sync_payload(
             f"已执行单步操作（{args['step_action']}）并同步页面", res
         )
+
+    def _render_plan_partial_failure(self, title: str, res: dict[str, Any]) -> str:
+        """渲染 ``bsk plan`` / ``bsk step`` 非零退出码的结构化部分失败结果。"""
+        lines = [title]
+        if res.get("session"):
+            lines.append(f"会话：{res['session']}")
+        if "completed" in res and "total" in res:
+            lines.append(f"执行进度：已完成 {res['completed']} / {res['total']} 步")
+        stopped = res.get("stopped")
+        if isinstance(stopped, dict):
+            idx = stopped.get("index")
+            step_no = f"第 {int(idx) + 1} 步" if isinstance(idx, int) and not isinstance(idx, bool) else "当前步骤"
+            act = str(stopped.get("action") or res.get("step_action") or "未知动作")
+            eff = str(res.get("effect_state") or stopped.get("effect_state") or "未声明")
+            lines.append(f"中止位置：{step_no}（{act}），副作用状态：{eff}")
+        if res.get("error_friendly"):
+            lines.append(f"失败原因：{res['error_friendly']}")
+        if res.get("hint"):
+            lines.append(f"上游建议：{res['hint']}")
+        if res.get("uncertain"):
+            lines.append(
+                "安全保护：该步副作用状态为 unknown（动作可能已经生效），会话已进入写保护状态。"
+                '请勿盲目重复提交前序或当前步骤；先用 bsk_inspect(action="observe") 与 '
+                'bsk_ledger(action="status") 核实页面实际结果，确认后再用 bsk_ledger(action="resolve") 解除保护。'
+            )
+        not_run = res.get("not_run")
+        if isinstance(not_run, list) and not_run:
+            brief_steps = []
+            for item in not_run[:10]:
+                if isinstance(item, dict):
+                    brief_steps.append(str(item.get("action") or item.get("index") or "?"))
+                else:
+                    brief_steps.append(str(item))
+            lines.append(f"未执行步骤（共 {len(not_run)} 步）：{' -> '.join(brief_steps)}")
+        if res.get("url"):
+            lines.append(f"当前地址：{res['url']}")
+        if res.get("saved_path"):
+            lines.append(
+                f"已保存完整观察文件：{res['saved_path']}（可用 bsk_inspect(action=\"view\", file=...) 离线检索）"
+            )
+        obs = res.get("observation")
+        if obs is not None and getattr(obs, "text", ""):
+            lines.append("")
+            lines.append("中止后的最新页面状态：")
+            lines.append(self.service.render_page(obs))
+        elif res.get("unchanged"):
+            lines.append("中止后页面较上次同步没有变化（unchanged）。")
+        return "\n".join(lines)
 
     # --- bsk_ledger ----------------------------------------------------
 
@@ -1638,6 +1775,7 @@ class BskBrowserPlugin(Star):
             purpose=args.get("purpose", ""),
             max_page_tokens=args.get("max_page_tokens"),
             redact_values=args.get("redact_values", False),
+            capture_network=args.get("capture_network", False),
             output_name=args.get("output_name", ""),
         )
         return (
@@ -1812,7 +1950,7 @@ class BskBrowserPlugin(Star):
         supported = self._observe_supported_params()
         forward: dict[str, Any] = {}
         ignored: list[str] = []
-        for name in ("cursor", "max_depth", "max_tokens", "tab_id"):
+        for name in ("cursor", "max_depth", "max_tokens", "probe_hover", "tab_id"):
             value = args.get(name)
             if value is None:
                 continue
@@ -1881,7 +2019,7 @@ class BskBrowserPlugin(Star):
                 continue
             # 有 **kwargs 时，任何名字都能传进去。
             if param.kind is inspect.Parameter.VAR_KEYWORD:
-                return frozenset({"cursor", "max_depth", "max_tokens", "tab_id"})
+                return frozenset({"cursor", "max_depth", "max_tokens", "probe_hover", "tab_id"})
             if param.kind in allowed_kinds:
                 supported.add(name)
         return frozenset(supported)
@@ -1922,6 +2060,8 @@ class BskBrowserPlugin(Star):
                 limit=args.get("limit"),
                 max_text_chars=args.get("max_text_chars"),
                 include_stack=include_stack,
+                level=args.get("level", ""),
+                include_browser=bool(args.get("include_browser", False)),
                 tab_id=args.get("tab_id"),
             )
         else:
@@ -1930,6 +2070,8 @@ class BskBrowserPlugin(Star):
                 since=cursor,
                 limit=args.get("limit"),
                 max_text_chars=args.get("max_text_chars"),
+                failed=bool(args.get("failed", False)),
+                url=args.get("url", ""),
                 tab_id=args.get("tab_id"),
             )
         return self._render_logs(label, cursor, log)
@@ -2109,7 +2251,14 @@ class BskBrowserPlugin(Star):
                 device=args.get("device", ""),
                 width=args.get("width"),
                 height=args.get("height"),
+                dpr=args.get("dpr"),
                 mobile=args.get("mobile", False),
+                no_mobile=args.get("no_mobile", False),
+                ua=args.get("ua", ""),
+                accept_language=args.get("accept_language", ""),
+                touch=args.get("touch", False),
+                no_touch=args.get("no_touch", False),
+                max_touch_points=args.get("max_touch_points"),
                 off=args.get("off", False),
                 tab_id=args.get("tab_id"),
             )
@@ -2144,7 +2293,18 @@ class BskBrowserPlugin(Star):
                 sub,
                 operation_id=args["operation_id"],
                 wait_ms=args.get("wait_ms"),
+                filename=args.get("filename", ""),
+                overwrite=bool(args.get("overwrite", False)),
             )
+            if res.get("path"):
+                lines = [
+                    f"挂起操作（{action}）已完成并保存下载文件：{res['path']}（{res.get('byte_size', 0)} 字节）"
+                ]
+                if res.get("warning"):
+                    lines.append(f"注意：{res['warning']}")
+                if res.get("data") is not None:
+                    lines.append(self._format_bounded_json(res["data"]))
+                return "\n".join(lines)
             return self._render_json_payload(f"挂起操作（{action}）", res.get("data"))
 
         # request-help
@@ -2215,9 +2375,9 @@ class BskBrowserPlugin(Star):
 
     @filter.llm_tool("bsk_session")
     async def bsk_session(self, event: AstrMessageEvent, **kwargs):
-        """管理浏览器会话、一键打开/增量同步页面、诊断环境与 Firefox 增强模式。
+        """管理浏览器会话、一键打开/增量同步页面、等待人工交还与环境诊断。
 
-        action 取 start / stop / list / open / sync / status / browsers /
+        action 取 start / stop / list / open / sync / wait / status / browsers / diagnostics /
         browser_enhance / browser_enhance_status / browser_restore_normal。
         推荐优先用 open 一键打开并紧凑同步、sync 增量同步（支持 compact/find/start_line/save_full）；
         查环境/版本漂移请用 status 或 browsers。
@@ -2275,6 +2435,8 @@ class BskBrowserPlugin(Star):
             astrbot_logger.exception("[bsk_browser] bsk_inspect(screenshot) 未预期错误")
             yield self._fail("截图时出现未预期的错误，请查看 AstrBot 日志。")
             return
+
+        self._touch_cep_lease(key, event)
 
         message = payload.for_llm
         if payload.warning:
@@ -2550,10 +2712,8 @@ class BskBrowserPlugin(Star):
     async def bsk_screenshot(self, event: AstrMessageEvent, full_page: bool = False):
         """给当前浏览器页面截图，并直接把图片发给用户。
 
-        （兼容保留，新用法请优先用 `bsk_inspect`（action="screenshot"）。
-        注意：新工具目前**只返回一段文字描述，不会把图片发给用户**；
-        要真的把图片发出去、或要整页截图（full_page），请继续用本工具
-        —— 这两件事目前只有本工具做得到。）
+        （旧版兼容工具，默认关闭。新用法请优先用 bsk_inspect(action="screenshot", full_page=..., send_to_user=true)，
+        它已完整支持整页长截图与直接把图片发送给用户。）
         图片会以消息形式发送，你不需要描述图片内容，除非用户要求。
 
         Args:
@@ -2574,6 +2734,8 @@ class BskBrowserPlugin(Star):
             astrbot_logger.exception("[bsk_browser] bsk_screenshot 未预期错误")
             yield self._fail(f"截图时出现未预期的错误：{exc}")
             return
+
+        self._touch_cep_lease(key, event)
 
         message = payload.for_llm
         if payload.warning:
@@ -2627,11 +2789,8 @@ class BskBrowserPlugin(Star):
     async def bsk_status(self, event: AstrMessageEvent):
         """检查浏览器环境是否正常（bsk 是否安装、浏览器扩展是否连上、有多少会话）。
 
-        当浏览器操作失败、或用户问"为什么用不了"时调用这个来排查。
-        它额外给出 bsk 版本与运行时长、已连接的浏览器实例（含"无响应"与
-        "版本不匹配"标记）、本对话那条会话的忙碌/不确定状态 —— 这些是
-        bsk_session（action="list"）看不到的，所以排查环境问题请用本工具
-        （它不带"请优先用新工具"的引导：它没有等价替代品）。
+        （旧版兼容工具，默认关闭。新用法请优先用 bsk_session(action="status") 或 bsk_session(action="browsers")，
+        它们已完整覆盖版本漂移、本地鉴权、浏览器实例与本对话会话状态诊断。）
 
         Args:
         """
@@ -2760,12 +2919,9 @@ class BskBrowserPlugin(Star):
     async def bsk_evaluate(self, event: AstrMessageEvent, expression: str):
         """在当前页面里执行一段 JavaScript 表达式，并返回它的值。
 
-        （兼容保留。本插件独有的能力，新工具里**没有**对应替代
-        —— 它是超出 BrowserSkill 的部分，请继续用本工具。）
-        这是高风险能力，默认关闭，且默认仅管理员可用（两项都在插件配置里，
-        需要管理员先去打开）。只在 bsk_inspect(action="observe") 读不到需要的东西时才用它，例如：
-        - 读取页面上没有直接显示的数据（元素属性、输入框里已有的内容）；
-        - 精确取出某个元素的文字，而不是靠 bsk_inspect(action="observe") 的摘要。
+        这是高风险独立工具，默认关闭且默认仅管理员可用。绝大多数读页面、抽表格/列表场景
+        请优先使用无需 JS 的 bsk_inspect(action="observe")、bsk_inspect(action="read") 或 bsk_inspect(action="extract")，
+        仅在 observe / read / extract 确实无法满足需求且管理员已显式开启 enable_evaluate 时才使用本工具。
 
         脚本在用户已登录的页面里运行，因此它能接触到页面上的全部内容。
         返回文本过长时会被截断，需要完整内容时请在表达式里先做筛选。

@@ -30,12 +30,14 @@ from .paths import resolve_data_dir
 from .shots import sanitize_session_id
 
 __all__ = [
+    "DIAGNOSTICS_DIR_NAME",
     "DOWNLOAD_DIR_NAME",
     "OBSERVATION_DIR_NAME",
     "TRACE_DIR_NAME",
     "UPLOAD_DIR_NAME",
     "VIDEO_DIR_NAME",
     "cleanup_downloads",
+    "prepare_diagnostics_path",
     "prepare_download_path",
     "prepare_observation_path",
     "prepare_trace_dir",
@@ -50,6 +52,7 @@ DOWNLOAD_DIR_NAME = "downloads"
 OBSERVATION_DIR_NAME = "observations"
 VIDEO_DIR_NAME = "videos"
 TRACE_DIR_NAME = "traces"
+DIAGNOSTICS_DIR_NAME = "diagnostics"
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._\u4e00-\u9fff-]+")
 _WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
@@ -352,3 +355,23 @@ def prepare_trace_dir(
     target = _ensure_contained(trace_root / safe_name, trace_root, what="录制目录")
     target.mkdir(parents=True, exist_ok=True)
     return target
+
+
+def prepare_diagnostics_path(
+    filename: str = "",
+    *,
+    data_dir: str = "",
+    logger: LoggerLike | None = None,
+) -> Path:
+    """在 ``<data_dir>/diagnostics/`` 下生成脱敏诊断包（``.zip``）安全落盘路径。"""
+    base = resolve_data_dir(data_dir, logger)
+    diag_root = (base / DIAGNOSTICS_DIR_NAME).resolve()
+    diag_root.mkdir(parents=True, exist_ok=True)
+    safe_name = _safe_filename(
+        filename or f"diagnostics-{int(time.time() * 1000)}.zip",
+        fallback_prefix="diagnostics",
+        default_ext=".zip",
+    )
+    if not safe_name.lower().endswith(".zip"):
+        safe_name = f"{safe_name}.zip"
+    return _ensure_contained(diag_root / safe_name, diag_root, what="诊断包")

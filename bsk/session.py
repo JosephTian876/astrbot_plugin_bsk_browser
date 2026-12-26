@@ -903,6 +903,13 @@ class SessionManager:
                         used_receipt=used_receipt,
                         used_bootstrap=used_bootstrap,
                     )
+                    if isinstance(exc.data, dict) and (
+                        isinstance(exc.data.get("post"), dict)
+                        or isinstance(exc.data.get("sync"), dict)
+                    ):
+                        self._ingest_response_receipt(
+                            entry, exc.data, requested_tab_id=target_tab
+                        )
                     # 只读型严格动作（目前仅 screenshot --full-page）遇到过期观察凭证时，
                     # 无页面写副作用，清掉旧凭证并在下一轮自动重同步重试一次。
                     if (
@@ -954,6 +961,14 @@ class SessionManager:
         receipt = entry.coop_receipts.get(tab_id)
         return receipt is not None and receipt.has_valid_context()
 
+    def mark_uncertain(self, key: str, reason: str = "") -> bool:
+        """显式将指定会话标记为不确定写保护态（例如 plan/step 返回 effect_state=unknown）。"""
+        entry = self._entries.get(key)
+        if entry is None or entry.closed:
+            return False
+        self._mark_uncertain(entry, reason or "命令返回未知副作用状态（effect_state=unknown）")
+        return True
+
     def clear_uncertain(self, key: str) -> bool:
         """在 ``bsk ledger resolve`` 成功核销后解除该会话本地的不确定写保护。"""
         entry = self._entries.get(key)
@@ -971,17 +986,65 @@ class SessionManager:
         *,
         requested_tab_id: int | None = None,
     ) -> None:
-        """若命令返回（如 ``bsk open`` / ``bsk sync`` / ``bsk plan``）自带新凭证，顺手更新本地缓存。"""
+        """若命令返回（如 ``bsk open`` / ``bsk sync`` / ``bsk plan`` / ``bsk step``）自带新凭证，顺手更新本地缓存。"""
         if not isinstance(data, dict):
             return
         candidate: Any = data
-        if "context_id" not in data and isinstance(data.get("sync"), dict):
-            candidate = data["sync"]
+        if "context_id" not in data:
+            if isinstance(data.get("post"), dict):
+                candidate = data["post"]
+            elif isinstance(data.get("sync"), dict):
+                candidate = data["sync"]
         receipt = CoopReceipt.from_sync_json(candidate)
         if receipt is not None:
             cls._store_receipt(entry, receipt, requested_tab_id=requested_tab_id)
             entry.had_sync = True
             entry.bootstrap_blank = False
+
+    async def wait_cooperation(
+        self,
+        key: str,
+        *,
+        tab_id: int | None = None,
+        timeout_ms: int | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """执行 ``bsk cooperate wait --json`` 等待人工交还控制权并刷新本地凭证。"""
+        self._ensure_open()
+        cap = await self.cooperation_capability()
+        if not cap.supported:
+            raise BskError(
+                "当前 bsk 版本不支持 cooperate wait",
+                friendly="当前本机 bsk 版本过旧，不支持等待人工交还控制权（cooperate wait）。请执行 `bsk update --yes` 升级后再试。",
+                code="unsupported_feature",
+                reason="unsupported_feature",
+            )
+        clamped_ms = (
+            max(100, min(25000, int(timeout_ms)))
+            if timeout_ms is not None
+            else None
+        )
+        effective_timeout = (
+            float(timeout)
+            if timeout is not None
+            else max(self._command_timeout, ((clamped_ms or 10000) / 1000.0) + 10.0)
+        )
+
+        def _build(sid: str) -> list[str]:
+            cmd = ["cooperate", "wait"]
+            if tab_id is not None:
+                cmd += ["--tab-id", str(int(tab_id))]
+            if clamped_ms is not None:
+                cmd += ["--timeout-ms", str(clamped_ms)]
+            return [*cmd, "--session", sid, "--json"]
+
+        res = await self.execute(
+            key,
+            _build,
+            timeout=effective_timeout,
+            allow_uncertain=True,
+        )
+        return res.data if isinstance(res.data, dict) else {}
 
     async def sync_cooperation(
         self,
@@ -1973,6 +2036,32 @@ class SessionManager:
         if command_leaves_blank_tab(raw_args):
             entry.bootstrap_blank = False
 
+    @staticmethod
+    def _error_context_valid(exc: BskError) -> bool | None:
+        """检查上游错误载荷（PR #944）是否声明控制上下文仍可复用（``context_valid``）。"""
+        payload = getattr(exc, "data", None)
+        if not isinstance(payload, dict):
+            return None
+        nodes: list[dict[str, Any]] = [payload]
+        for key in ("data", "error", "stopped"):
+            sub = payload.get(key)
+            if isinstance(sub, dict):
+                nodes.append(sub)
+                sub_err = sub.get("error")
+                if isinstance(sub_err, dict):
+                    nodes.append(sub_err)
+                    if isinstance(sub_err.get("data"), dict):
+                        nodes.append(sub_err["data"])
+                if isinstance(sub.get("data"), dict):
+                    nodes.append(sub["data"])
+        for node in nodes:
+            if isinstance(node.get("context_valid"), bool):
+                return node["context_valid"]
+        for node in nodes:
+            if node.get("dispatched") is False or node.get("press_sent") is False:
+                return True
+        return None
+
     def _handle_coop_error(
         self,
         entry: _Entry,
@@ -1986,7 +2075,19 @@ class SessionManager:
         if exc.code == CODE_USER_ABORTED:
             entry.coop_receipts.clear()
             return
+        ctx_valid = self._error_context_valid(exc)
+        if exc.reason in ("target_moved", "target_covered"):
+            if ctx_valid is False:
+                self._invalidate_tab_receipt(entry, tab_id)
+            elif ctx_valid is True and used_receipt is not None:
+                # 上游 PR #944：派发前拒绝且声明控制上下文有效，保留可复用凭证避免多余重同步。
+                used_receipt.context_consumed = False
+            return
         if exc.reason in COOPERATION_INVALIDATING_REASONS:
+            if ctx_valid is True:
+                if used_receipt is not None:
+                    used_receipt.context_consumed = False
+                return
             self._invalidate_tab_receipt(entry, tab_id)
             if used_bootstrap and exc.reason in (
                 "cooperation_sync_required",
