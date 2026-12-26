@@ -6,18 +6,18 @@ desc: |
   打开网页、读取与抽取表格/列表、多步批处理填表点击、处理原生弹窗、截图发图。因为复用的是你日常在用的真实浏览器，
   所以需要登录才能看的页面（后台、邮箱、内部系统）也能直接访问，不必单独重新登录。
 
-  【工具】默认启用 10 个核心静态工具 + 可选 3 个扩展静态工具（均采用启动期静态注册，100% 保护大模型 KV 前缀缓存）：
-  - bsk_session：管理会话、一键打开/增量同步（open/sync 支持 compact/find/start_line/save_full）、环境诊断（status/browsers）与 Firefox BiDi 增强模式；
+  【工具】v0.6.0 起默认仅启用 9 个精干静态核心工具 + 可选 3 个扩展静态工具（全部启动期静态注册，100% 保护大模型 KV 前缀缓存）：
+  - bsk_session：管理会话、一键打开/增量同步（open/sync 支持 compact/find/start_line/save_full）、等待人工交还（wait）、环境诊断（status/browsers/diagnostics）与 Firefox BiDi 增强模式；
   - bsk_page：导航、前进后退、刷新、等待页面加载与等待元素（wait_for_element/wait_ms）；
-  - bsk_inspect：页面观察、快照、HTML、无 JS 结构化读取与表格抽取（read/extract/view）、日志、以及支持整页与直接发图的截图（full_page + send_to_user）；
-  - bsk_plan：多步原子批处理（plan/step，支持 until_visible 与 expect 前置断言，显著降低对话轮次）；
+  - bsk_inspect：页面观察（支持 probe_hover）、快照、HTML、无 JS 结构化读取与表格抽取（read/extract，CSV 自动安全沙箱导出）、日志过滤（console level / network failed+url）、离线查阅（view），以及支持整页与直接发图的截图（full_page + send_to_user）；
+  - bsk_plan：多步原子批处理（run 批量 1–20 步，单步 expect 写在 steps[i] 内，完整呈现中途失败与 post 观察；step 单步同步）；
   - bsk_ledger：Intent WAL 未知操作查询与核销（status/resolve）；
-  - bsk_interact：点击、悬停、滚动、输入、选择、按键、拖拽（drag）、白名单上传（upload）与安全沙箱下载（download）；
+  - bsk_interact：点击、悬停、滚动、输入、选择、按键（支持 @eN 与 CSS 选择器）、拖拽（drag）、白名单上传（upload）与安全沙箱下载（download）；
   - bsk_tabs：标签页管理与借用/归还；
-  - bsk_assist：窗口尺寸、设备模拟、求助真人，以及原生 JS 弹窗与挂起操作恢复（dialog_*/operation_*）；
-  - bsk_debug / bsk_load_tools：网络抓包与调试工具及其只读引导；
-  - 可选静态扩展工具（默认关闭，按需在配置开启）：bsk_video（录屏）、bsk_record（操作录制）、bsk_recipe（工作流配方）。
-  旧版兼容工具仍可通过 legacy_tools / legacy_fringe_tools 开关控制；v0.4.0 起关闭 legacy_tools 不再损失诊断与截图发图能力。
+  - bsk_assist：窗口尺寸、完整设备模拟（emulate）、求助真人，以及原生 JS 弹窗与挂起操作恢复（dialog_*/operation_*，支持挂起下载安全保存）；
+  - bsk_debug：网络抓包、性能分析、规则拦截与请求重放调试工具；
+  - 可选静态扩展工具（默认关闭，按需在配置开启）：bsk_video（录屏）、bsk_record（操作录制，支持探测 --capture-network）、bsk_recipe（工作流配方）。
+  高危工具 bsk_evaluate 与旧版兼容工具（含 bsk_load_tools）默认静态停用且防框架收尾覆写复活；仍依赖旧工具名的用户可在配置开启 legacy_tools。
 
   【前置条件】使用前必须自己准备好这三样，插件不会替你安装：
   1. 已安装 bsk 命令行工具（推荐 0.7.1+，本插件不附带、不捆绑任何二进制文件）；
@@ -36,5 +36,5 @@ desc: |
   LICENSE-AGPL，双许可声明与理由见 README 第 12 节。
 author: JosephTian876
 repo: https://github.com/JosephTian876/astrbot_plugin_bsk_browser
-version: 0.5.1
+version: 0.6.0
 astrbot_version: ">=4.16"

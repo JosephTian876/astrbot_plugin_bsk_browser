@@ -167,7 +167,7 @@ bsk --version
 | `screenshot_dir` | 字符串 | `""`（空） | 截图保存目录。留空默认落在插件数据目录下的 `shots`（`data/plugin_data/astrbot_plugin_bsk_browser/shots`）并定期清理。 |
 | `journal_path` | 字符串 | `""`（空） | 会话所有权台账位置。留空默认落在插件数据目录下的 `sessions.json`，用于 AstrBot 意外崩溃重启后精确回收本插件遗留窗口。 |
 | `max_page_chars` | 整数 | `3000` | 单次读网页或执行 JS 返回给模型的字符上限（范围 200–20000）。配合 `sync(find=...)` 或 `read`/`extract` 可进一步节省上下文。 |
-| `legacy_tools` | 布尔 | `true` | 是否注册旧版兼容工具。默认开启以保证老提示词平滑升级。**自 v0.4.0 起，环境诊断已合入 `bsk_session`，整页与直发聊天截图已合入 `bsk_inspect`，关闭本开关不再损失任何能力**，每轮还能省下 1631–3864 字符工具说明（见 6.3）。`bsk_evaluate` 不受本项影响。 |
+| `legacy_tools` | 布尔 | `false` | 是否注册旧版兼容工具（`bsk_screenshot`/`bsk_close`/`bsk_status`/`bsk_logs`/`bsk_load_tools`）。**v0.6.0 起默认关闭且零能力损失**：环境诊断已合入 `bsk_session`，整页与直发聊天截图已合入 `bsk_inspect`，默认仅激活 **9 个精干静态核心工具**，每轮节省约 2,500–4,200 字符固定工具定义开销；老提示词仍需旧工具名时可随时开启。`bsk_evaluate` 不受本项影响。 |
 | `legacy_fringe_tools` | 布尔 | `false` | 是否注册罕见的 3 个旧工具：`bsk_open`、`bsk_read`、`bsk_act`。默认关闭，仅在 `legacy_tools=true` 且旧提示词仍直接引用这三个名字时开启。 |
 | `lazy_debug_tool` | 布尔 | `true` | 兼容保留项。自 v0.3.3 起，为杜绝轮中改写工具列表击穿大模型 KV 前缀缓存，`bsk_debug` 始终在启动期静态注册（在 AstrBot `deferred_tool_search` 模式下原生进入延迟工具索引池、常规对话零线协议开销），`bsk_load_tools` 保留为纯只读引导入口。 |
 | `enable_evaluate` | 布尔 | `false` | **允许执行 JavaScript（高风险，默认关闭）。强烈建议保持关闭**。v0.4.0+ 已提供无 JS 结构化读取（`bsk_inspect` 的 `read` / `extract`），绝大多数场景无需开启 JS。 |
@@ -225,35 +225,35 @@ bsk --version
 
 ---
 
-## 6. 13 个静态工具族 + 两组 legacy 旧工具
+## 6. 9 个默认核心静态工具 + 可选扩展与兼容旧工具
 
-插件一共提供 **21 个工具**（10 个核心静态工具 + 3 个选配静态扩展工具 + 8 个兼容旧工具），**默认静态激活 15 个**给模型；**推荐新用户或已迁移提示词的用户关闭 `legacy_tools`（精简为 11 个且零能力损失）**：
+插件一共定义 **21 个工具**（9 个核心静态工具 + 3 个选配静态扩展工具 + 9 个兼容/高危工具），**v0.6.0 起默认仅静态激活 9 个精干核心工具**（比官方 `bsk mcp` 的 11 个更精简，零能力损失、100% 启动期静态确定性注册且防框架收尾覆写复活，完整保护大模型 KV 前缀缓存）：
 
-- **10 个核心静态工具（默认启用，共 81 个 action）** —— 覆盖会话建管与诊断、增量同步、导航等待、无 JS 结构化采集、整页与直发聊天截图、多步批处理 `bsk_plan`、Intent WAL `bsk_ledger`、页面交互与沙箱上传/下载、标签页管理、原生弹窗与求助、抓包调试与只读引导；
-- **3 个选配静态扩展工具（默认静默关闭，共 13 个 action）** —— `bsk_video`（录屏）、`bsk_record`（操作录制）、`bsk_recipe`（工作流配方），按配置在启动期静态开启，平时零上下文开销；
-- **以上 13 个现代静态工具族合计 94 个 action**，全部采用**启动期静态确定性注册**，绝不在对话中途改写 `req.func_tool`，100% 保护大模型 KV 前缀缓存并原生兼容 AstrBot 4.30+ `deferred_tool_search`；
-- **8 个兼容旧工具** —— core 4 个（`bsk_screenshot` / `bsk_close` / `bsk_status` / `bsk_logs`，受 `legacy_tools` 控制，默认开启）+ fringe 3 个（`bsk_open` / `bsk_read` / `bsk_act`，受 `legacy_fringe_tools` 控制，默认关闭）+ 独立高危 `bsk_evaluate`（仅受 `enable_evaluate` 与 `evaluate_require_admin` 运行时门控，始终静态注册）。
+- **9 个默认核心静态工具（默认启用，推荐子智能体如 `butler` 管家工具白名单直接对齐此 9 个名字）**：
+  `bsk_session`、`bsk_page`、`bsk_inspect`、`bsk_plan`、`bsk_ledger`、`bsk_interact`、`bsk_tabs`、`bsk_assist`、`bsk_debug`
+- **3 个选配静态扩展工具（默认静态停用 `active=False`，共 13 个 action）** —— `bsk_video`（录屏）、`bsk_record`（操作录制）、`bsk_recipe`（工作流配方），按配置在启动期静态开启，平时零上下文开销；
+- **独立高危工具（默认静态停用 `active=False`）** —— `bsk_evaluate`：仅在显式开启 `enable_evaluate=true` 时于启动期激活（同时保留运行时双重管理员锁纵深防线）；
+- **8 个兼容旧工具（含 `bsk_load_tools`，默认静态停用 `active=False`）** —— `legacy_tools=true` 时恢复 `bsk_screenshot` / `bsk_close` / `bsk_status` / `bsk_logs` / `bsk_load_tools`；再开启 `legacy_fringe_tools=true` 恢复 `bsk_open` / `bsk_read` / `bsk_act`。
 
-默认静态激活数 = `10 核心 + 4 旧 core + 1 bsk_evaluate = 15`。关闭 `legacy_tools` 后 = `10 核心 + 1 bsk_evaluate = 11`。
+默认静态激活数 = **9 个核心静态工具**。
 
-你不需要记这些名字 —— 直接对机器人说人话就行，模型会自己决定调哪个。下表供你排查问题时对照。
+你不需要记这些名字 —— 直接对机器人说人话就行，模型会自己决定调哪个。下表供你排查问题或配置子智能体白名单（如 `butler`）时对照。
 
-### 6.1 十个核心静态工具 + 三个选配扩展工具（共 13 族 / 94 action）
+### 6.1 九个默认核心静态工具 + 三个选配扩展工具
 
-#### 核心静态工具（默认启用，10 个 / 81 action）
+#### 默认核心静态工具（默认启用，9 个）
 
 | 工具名 | 做什么 | `action` 取值 | 模型通常在什么时候调用 |
 |---|---|---|---|
-| `bsk_session` | 管理会话、一键打开与增量同步、环境诊断与 Firefox BiDi 增强模式。 | `start`、`stop`、`list`、`open`、`sync`、`status`、`browsers`、`browser_enhance`、`browser_enhance_status`、`browser_restore_normal`（10 个） | 优先用 `open` 一键打开并紧凑同步、用 `sync` 增量同步（支持 `compact`/`find`/`start_line`/`save_full`）；排查版本漂移与连接状态用 `status` / `browsers`（支持非管理员自助排查）；Firefox 需要完整增强能力时用 `browser_enhance*`。 |
+| `bsk_session` | 管理会话、一键打开与增量同步、等待人工交还、环境诊断（含探测版脱敏诊断包导出）与 Firefox BiDi 增强模式。 | `start`、`stop`、`list`、`open`、`sync`、`wait`、`status`、`browsers`、`diagnostics`、`browser_enhance`、`browser_enhance_status`、`browser_restore_normal`（12 个） | 优先用 `open` 一键打开并紧凑同步、用 `sync` 增量同步（支持 `compact`/`find`/`start_line`/`save_full`）；用户接管标签页后用 `wait` 等待交还；排查版本漂移与连接状态用 `status` / `browsers`（支持非管理员自助排查）；`diagnostics` 在 `bsk >= 0.7.2` 上导出脱敏诊断包到 `diagnostics/`。 |
 | `bsk_page` | 页面导航、历史前后退、刷新、等待加载与等待元素就绪。 | `navigate`、`back`、`forward`、`reload`、`wait`、`wait_for_element`、`wait_ms`（7 个） | 打开网址、刷新（可 `hard` 绕缓存）、等待页面生命周期，或用 `wait_for_element` 等待目标元素进入 `visible`/`hidden`/`attached`/`detached` 状态。 |
-| `bsk_inspect` | 读取与无 JS 结构化抽取页面内容、离线查阅观察文件、读日志，以及**整页/直发聊天截图**。 | `observe`、`snapshot`、`html`、`screenshot`、`console`、`network`、`read`、`extract`、`view`（9 个） | 读页面用 `observe`；无 JS 读取字段/抽取表格列表用 `read` / `extract`（`discover`/`table`/`list`，支持 `json`/`csv`）；离线检索 `save_full` 文件用 `view`；`screenshot` 支持 `full_page=true`、`scope` 与 `send_to_user=true` 直接把截图发到聊天。 |
-| `bsk_plan` | 多步原子批处理与单步同步执行（显著削减对话轮次）。 | `run`、`step`（2 个） | 需要连续填表、勾选、点击搜索并等待结果时，用 `run` 一次性按序提交 1–20 步（遇错即停并返回同步状态），支持 `until_visible` 与 `expect` 前置断言。 |
+| `bsk_inspect` | 读取与无 JS 结构化抽取页面内容、离线查阅观察文件、按条件过滤控制台/网络日志，以及**整页/直发聊天截图**。 | `observe`、`snapshot`、`html`、`screenshot`、`console`、`network`、`read`、`extract`、`view`（9 个） | 读页面用 `observe`（支持 `probe_hover`）；无 JS 读字段/抽表格列表用 `read` / `extract`（`csv` 自动安全落盘到沙箱并返回路径与预览，支持 `csv_safe`）；`network` 支持 `failed` / `url` 过滤，`console` 支持 `level` / `include_browser` 过滤；`screenshot` 支持 `full_page=true`、`scope` 与 `send_to_user=true` 直接发图。 |
+| `bsk_plan` | 多步原子批处理与单步同步执行（显著削减对话轮次，遇错完整返回进度、副作用状态与 `post` 页面观察）。 | `run`、`step`（2 个） | 需要连续填表、勾选、点击搜索并等待结果时，用 `run` 一次性按序提交 1–20 步（单步前置断言 `expect` 写在 `steps[i]` 内）；单步同步用 `step`（9 个动作，支持顶层 `expect`）。 |
 | `bsk_ledger` | 查看或核销 Intent WAL 中挂起的未知状态操作台账。 | `status`、`resolve`（2 个） | 当上一步写操作因断连进入 `uncertain` 写保护态时，先通过 `status` 或人工观察确认真实状态，再用 `resolve` 安全解除写保护（不必销毁整条会话）。 |
 | `bsk_debug` ⚠️ | 网络抓包与调试：性能分析、请求证据、导出与显式流量控制。**启动期静态注册**。 | `performance`、`aggregate`、`duplicates`、`capabilities`、`activity`、`wait`、`pin`、`unpin`、`start`、`stop`、`status`、`requests`、`request`、`operations`、`operation`、`console`、`pages`、`export`、`rules`、`rule_add`、`rule_enable`、`rule_disable`、`rule_remove`、`replay`（24 个） | 排查接口返回、慢请求、重复请求，或拦截/改写/重放请求。⚠️ `replay` 会带着登录态重发真实请求（可能改动服务端数据）；`rule_add` / `rule_enable` 能改写或伪造返回。 |
-| `bsk_load_tools` | 只读调试引导入口。 | `debug`（1 个） | 兼容既有提示词；调用时只返回适配当前会话模式（常规 / `deferred_tool_search`）的 `bsk_debug` 调用速查，绝不在轮中修改工具列表。 |
-| `bsk_interact` | 与页面交互：点击、输入、按键、滚动、拖拽、白名单上传与安全沙箱下载。 | `click`、`hover`、`wheel`、`scroll-to`、`focus`、`blur`、`fill`、`select`、`press`、`drag`、`upload`、`download`（12 个） | 点击、填表、拖拽排序，或在开启对应配置后受沙箱保护地上传/下载文件。支持 `no_popup_tracking`、`trusted`（Firefox 增强）与 `expect` 前置断言。 |
+| `bsk_interact` | 与页面交互：点击、输入、按键（支持 `@eN` 与 CSS 选择器）、滚动、拖拽、白名单上传与安全沙箱下载。 | `click`、`hover`、`wheel`、`scroll-to`、`focus`、`blur`、`fill`、`select`、`press`、`drag`、`upload`、`download`（12 个） | 点击、填表、拖拽排序，或在开启对应配置后受沙箱保护地上传/下载文件。支持 `no_popup_tracking`、`trusted`（Firefox 增强）与 `expect` 前置断言。 |
 | `bsk_tabs` | 管理当前会话可见的标签页。 | `list`、`create`、`select`、`close`、`borrow`、`return`（6 个） | 多页切换，或用 `borrow` 临时借用用户已打开的标签页、用完 `return` 归还（停止会话时自动归还）。 |
-| `bsk_assist` | 窗口尺寸、设备模拟、求助真人、原生 JS 弹窗处理与挂起操作恢复。 | `resize`、`emulate`、`request-help`、`dialog_status`、`dialog_accept`、`dialog_dismiss`、`operation_await`、`operation_cancel`（8 个） | 响应式测试（内置 7 种设备预设）；遇到扫码/验证码用 `request-help`；遇到 `alert`/`confirm`/`prompt` 卡死（`EXIT_DIALOG_PENDING=6`）时用 `dialog_*` 与 `operation_*` 彻底解套。 |
+| `bsk_assist` | 窗口尺寸、完整设备模拟、求助真人、原生 JS 弹窗处理与挂起操作恢复（含挂起下载落盘）。 | `resize`、`emulate`、`request-help`、`dialog_status`、`dialog_accept`、`dialog_dismiss`、`operation_await`、`operation_cancel`（8 个） | 响应式与设备模拟（支持预设及 `dpr`/`ua`/`touch` 等进阶覆盖）；遇到扫码/验证码用 `request-help`；遇到 `alert`/`confirm`/`prompt` 卡死（`EXIT_DIALOG_PENDING=6`）时用 `dialog_*` 与 `operation_await`（支持传 `filename` 安全保存挂起的下载）彻底解套。 |
 
 #### 选配静态扩展工具（默认静默关闭，3 个 / 13 action）
 
@@ -270,38 +270,33 @@ bsk --version
 - **`bsk_session(start)` 的 `no_focus` 参数**：本插件始终在后台打开 Agent Window、不抢桌面焦点，保留该参数用于与 BrowserSkill 对齐。
 - **`bsk_assist(request-help)` 的 `outcome` 语义**：只有 `continued` 与 `completed` 表示真人已完成；`cancelled` / `timed_out` / `navigated` / `disabled` 均不是继续信号，插件会如实转达给模型。
 
-### 6.2 两组 legacy 旧工具
+### 6.2 兼容旧工具与高危工具分组
 
-0.1.x 时代的单动作工具一共 8 个，保留用于兼容既有提示词，按两组控制：
+0.1.x 时代的单动作工具与只读调试引导工具均默认静态停用（`active=False`），按需通过配置项恢复：
 
 | 分组 | 工具名 | 由哪一项配置控制 | 默认 | 现代替代 |
 |---|---|---|---|---|
-| core（4 个） | `bsk_screenshot`、`bsk_close`、`bsk_status`、`bsk_logs` | `legacy_tools` | 注册 | `bsk_inspect(screenshot)` / `bsk_session(stop/status)` / `bsk_inspect(console/network)` |
-| fringe（3 个） | `bsk_open`、`bsk_read`、`bsk_act` | `legacy_tools` + `legacy_fringe_tools` | **不注册** | `bsk_session(open)` / `bsk_page` / `bsk_inspect` / `bsk_interact` |
-| 独立高危（1 个） | `bsk_evaluate` | `enable_evaluate` + `evaluate_require_admin` | 静态注册（默认运行时拒绝） | 绝大多数读表场景优先用 `bsk_inspect(read/extract)` |
+| core + 引导（5 个） | `bsk_screenshot`、`bsk_close`、`bsk_status`、`bsk_logs`、`bsk_load_tools` | `legacy_tools` | **不注册（停用）** | `bsk_inspect(screenshot)` / `bsk_session(stop/status)` / `bsk_inspect(console/network)` / `bsk_debug` |
+| fringe（3 个） | `bsk_open`、`bsk_read`、`bsk_act` | `legacy_tools` + `legacy_fringe_tools` | **不注册（停用）** | `bsk_session(open)` / `bsk_page` / `bsk_inspect` / `bsk_interact` |
+| 独立高危（1 个） | `bsk_evaluate` | `enable_evaluate` + `evaluate_require_admin` | **不注册（停用）** | 绝大多数读表场景优先用 `bsk_inspect(read/extract)` |
 
-### 6.3 关于旧工具开关与实测工具块开销
+### 6.3 关于默认 9 工具瘦身与子智能体白名单对齐
 
-**`legacy_tools` 默认开启（`true`）** 是为了保证老用户无感平滑升级。自 v0.4.0 起，所有诊断与发图能力都已完整合入核心静态工具，**强烈建议新用户或已迁移提示词的用户将 `legacy_tools` 设为 `false`** —— 零能力损失、工具列表更聚焦。
+自 `v0.6.0` 起，**`legacy_tools` 默认关闭（`false`）**，且 **`bsk_evaluate` 在 `enable_evaluate=false` 时启动期静态停用**，默认仅向模型暴露 **9 个精干静态核心工具**（零能力损失、并防止框架启动收尾覆写复活禁用工具）：
 
-以下为本机真实 AstrBot `ToolSet` 序列化口径实测数据（`len(json.dumps(..., ensure_ascii=False))`，仅计本插件工具段）：
+```
+bsk_session, bsk_page, bsk_inspect, bsk_plan, bsk_ledger, bsk_interact, bsk_tabs, bsk_assist, bsk_debug
+```
 
-| 配置 | 静态激活工具数 | Google | Anthropic | OpenAI |
-|---|---|---|---|---|
-| 全部打开（13 静态 + 8 旧） | 21 个 | 34673 | 34870 | 35414 |
-| `legacy_tools=true` + `legacy_fringe_tools=true`（10 核心 + 8 旧） | 18 个 | 31214 | 31405 | 31853 |
-| **默认**（`legacy_tools=true`、fringe 关、3 选配关） | **15 个** | **29273** | **29392** | **29792** |
-| **推荐精简**（`legacy_tools=false`，10 核心 + `bsk_evaluate`，零能力损失） | **11 个** | **27642** | **27653** | **27989** |
-| 精简 + 3 选配全开（13 静态 + `bsk_evaluate`） | 14 个 | 31101 | 31118 | 31550 |
-
-- 关掉 `legacy_tools` 相对默认省下 **1631 / 1739 / 1803 字符**，相对 8 旧全开省下 **3572 / 3752 / 3864 字符**；
-- 3 个选配工具（`bsk_video` / `bsk_record` / `bsk_recipe`）默认静默关闭，省下 **3459 / 3465 / 3561 字符**；
+- 相比 `v0.5.1` 默认的 15 个活跃工具，少注册 6 个冗余/未启用工具，每轮直接省下约 **2,500–4,200 字符**固定工具定义开销；
+- 若使用代理女仆 / 子智能体（例如 `butler` 管家）并为其配置工具白名单，请同步更新为上述 9 个核心工具名，避免残留旧版工具或已停用的 `bsk_evaluate`；
+- 3 个选配工具（`bsk_video` / `bsk_record` / `bsk_recipe`）默认静默关闭，平时零上下文开销；
 - 若在 AstrBot 4.30+ 中开启 `tool_schema_mode="deferred_tool_search"`，全部静态工具进一步由宿主按需检索，常规对话的线协议工具前缀开销近乎归零，同时保持 KV 前缀缓存 100% 稳定。
 
 两个已知限制：
 
-1. 注册期开关（`legacy_tools` / `legacy_fringe_tools` / `enable_video` / `enable_record` / `enable_recipe`）**只在插件重新加载时生效**；
-2. 若在 AstrBot WebUI 的「扩展 → 组件」里手动停用过某个工具，框架侧停用状态始终优先。
+1. 注册期开关（`legacy_tools` / `legacy_fringe_tools` / `enable_evaluate` / `enable_video` / `enable_record` / `enable_recipe`）**只在插件重新加载时生效**；
+2. 若在 AstrBot WebUI 的「扩展 → 组件」里手动停用过某个工具，本插件绝不会强制重新激活它，框架侧手动停用始终优先。
 
 ### 6.4 `bsk_act` 支持的动作（兼容旧工具参考）
 

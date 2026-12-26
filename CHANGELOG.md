@@ -4,6 +4,39 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.6.0] - 2026-12-26
+
+合并发布版（跳过已驳回的 `0.5.1`）：100% 通过 `cloud.astrbot.app` 插件市场合规检查并引入全仓永久 AST 合规门禁，彻底修复 5 项 P0 与 4 项 P1 运行时缺陷，对齐腾讯 `BrowserSkill / bsk 0.7.1 / main` 高价值过滤与上下文复用能力，并将默认静态工具面精简至 **9 个核心静态工具**（100% 启动期静态确定性注册，零轮中变异，显著降低工具前缀 Token 占用）。
+
+### 合规与门禁加固
+
+- **移除违规死代码与永久全仓 AST 合规守卫**：
+  - 删除 `tests/verify_evaluate_gate.py` 中历史遗留的 `import logging` / `logging.getLogger` 死代码，改用临时替换 `main.astrbot_logger` 静默记录桩并断言异常日志；清理 `requirements.txt` 过时 `logging` 注释；
+  - 扩展 `tests/test_logger_injection.py` 与 `tests/verify_release_ready.py` 的 AST 扫描范围至**全仓全部 `.py` 文件**（含 `cep_bridge.py` 与 `tests/*.py`），永久锁定 `0 import logging / logging.getLogger`、`0 __del__`、`0 eval/exec`、`0 同步 HTTP 库`、`生产代码 0 print()`、`非 main.py 0 astrbot 导入` 与 `0 面向用户 Markdown 标记`；
+  - 将 `cleanup_shots` / `cleanup_downloads` 等目录遍历 I/O 通过 `asyncio.to_thread` 移出主事件循环线程。
+
+### 修复（5 项 P0 + 4 项 P1）
+
+- **P0-1 `bsk_plan` 后置观察与凭证解析（`bsk/cooperation.py`、`bsk/session.py`）**：`extract_sync_observation()` 与 `_ingest_response_receipt()` 优先读取 `bsk 0.7.1` 返回的顶层 `"post"` 键（兼容 `"sync"` 回退），`bsk_plan(run/step)` 后完整保留页面观察与最新 `context_id` / `observation_id`；
+- **P0-2 `bsk_plan(action="run")` 顶层 `expect` 拦截（`bsk/tools.py`、`bsk/service_v040.py`）**：将顶层 `expect` 限定给 `action="step"`，在 `action="run"` 时给出清晰中文引导，告知模型将 `expect` 写入 `steps[i]` 对象内部，不再触发上游 CLI `invalid_params` 拒绝；
+- **P0-3 `bsk_plan` / `bsk_step` 非零部分失败结构化拆包（`bsk/runner.py`、`bsk/service_v040.py`、`main.py`）**：解包失败 JSON 中的 `completed` / `stopped` / `not_run` / `post` 与上游 `hint`；当 `effect_state == "unknown"` 时立即标记会话 `uncertain=True` 锁定写保护并完整渲染进度、失败原因与中止后页面观察；
+- **P0-4 `bsk_inspect(action="extract", output_format="csv")` 沙箱导出（`bsk/service_v040.py`、`main.py`）**：自动经 `bsk/sandbox.py` 分配 `<data_dir>/downloads/<session>/*.csv` 并传 `--out`（支持 `--csv-safe` / `--overwrite`），返回安全落盘路径与前若干行预览；
+- **P0-5 `DaemonSupervisor` 探测与协议错配字段修正（`bsk/daemon.py`、`bsk/errors.py`）**：`_probe_running()` 补充 `BSK_BROWSER_WAIT_MS="0"` 避免无浏览器连接时 5 秒等待撞破 3 秒超时，并识别 `version_too_old` 外部旧 daemon；`check_version_health()` 优先读取上游真实字段 `peer_protocol_version` / `daemon_protocol_version`（保留旧键兼容）；为 Windows Job Object `os error 5` 补充直指 `manage_daemon` 的中文排障提示；
+- **P1-1 ~ P1-4 一致性与时序根治**：
+  - 拆分 `STEP_ACTIONS`（9 项，去除 `wait-for-element`）与 `PLAN_STEP_ACTIONS`（10 项）；
+  - 修复 `bsk_interact(action="press")` 传 CSS 选择器时误发 `--ref` 的问题（`@eN` 走 `--ref`，CSS 选择器走 `--selector`）；
+  - 为 `bsk_session(action="sync")` / `open` 补齐 `start_line` / `find` / `match_text` / `line_count` 中文互斥与依赖预检；
+  - 根治 `enabled=false` 时 21 个工具仍为 `active=True` 以及 AstrBot `star_manager` 启动收尾覆写复活禁用工具的竞态问题（通过统一 `_sync_tool_active_states()` + `@filter.on_astrbot_loaded()` + 可取消 post-init 对齐，确保停用的旧工具、`bsk_evaluate` 与选配工具稳定保持 `active=False` 且绝不泄漏进 `offered_tools`，同时绝不覆盖 WebUI 手动关闭状态）；清理 `bsk_screenshot` / `bsk_status` / `bsk_evaluate` 过期 docstring 与 `**` 标记，并为 `bsk_inspect(screenshot)` / `bsk_screenshot` 补齐 `_touch_cep_lease`。
+
+### 新增与工具面瘦身
+
+- **默认精简为 9 个核心静态工具**：`legacy_tools` 默认值切换为 `false`（`bsk_load_tools` 归入兼容工具组），`bsk_evaluate` 在 `enable_evaluate=false` 时启动期静态置 `active=False`（保留运行时 `_evaluate_denied` 纵深防线）。默认仅激活 **9 个精干静态核心工具**：`bsk_session`、`bsk_page`、`bsk_inspect`、`bsk_plan`、`bsk_ledger`、`bsk_interact`、`bsk_tabs`、`bsk_assist`、`bsk_debug`（如需为 `butler` 等子智能体配置浏览器工具白名单，请对齐此 9 个核心工具名）；
+- **高杠杆省 Token 过滤与上游 `0.7.1 / main` 能力对齐**：
+  - `bsk_inspect`：`network` 新增 `failed` / `url` 过滤，`console` 新增 `level` / `include_browser` 过滤，`observe` 新增 `probe_hover`，`extract` 新增 `csv_safe` / `overwrite` / `filename`；
+  - `bsk_assist`：`operation_await` 新增 `filename` / `overwrite` 安全沙箱下载保存，`emulate` 补齐 `dpr` / `no_mobile` / `ua` / `accept_language` / `touch` / `no_touch` / `max_touch_points`；
+  - 协作协议增强：`bsk/cooperation.py` 将 `"open"` 纳入标签文档替换失效追踪；`bsk/session.py` 适配上游 PR `#944`，对 `target_moved` / `target_covered` 等声明 `context_valid=true` 的派发前拒绝保留控制凭证避免多余同步；`bsk_session` 新增 `action="wait"`（`bsk cooperate wait`）；
+  - 能力探测门控：`bsk_session(action="diagnostics")` 按需探测 `bsk diagnostics export`（PR `#837`，落盘 `<data_dir>/diagnostics/*.zip`），`bsk_record(action="start", capture_network=true)` 按需探测 `--capture-network`（PR `#728`），在当前 `bsk 0.7.1` 上优雅提示升级而不崩溃。
+
 ## [0.5.1] - 2026-12-25
 
 延迟工具检索命中率补丁版：为核心浏览器工具的描述补充自然中英文检索意图关键词，显著提升 AstrBot 4.30+ `deferred_tool_search` 模式下用户以中文（如「打开链接」「访问网址」「浏览网页」「读取网页正文」「网页截图」等）发起网页操作请求时的工具召回准确度。**零配置变更、零 schema 变更，完全向后兼容。**
