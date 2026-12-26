@@ -503,6 +503,28 @@ def main() -> int:
         else "",
     )
 
+    # ③ 发版归档排除 tests/ 与重型架构图，避免插件市场扫描测试脚本 CLI print()
+    gitattr_path = PROJECT / ".gitattributes"
+    gitattr_lines = (
+        [
+            ln.strip()
+            for ln in gitattr_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        if gitattr_path.is_file()
+        else []
+    )
+    has_tests_export_ignore = any(
+        re.fullmatch(r"/?tests/?\s+export-ignore", ln) for ln in gitattr_lines
+    )
+    check(
+        ".gitattributes 已排除 tests/ 发版归档（export-ignore）",
+        has_tests_export_ignore,
+        "发版 ZIP 仅含运行时文件，排除测试脚本"
+        if has_tests_export_ignore
+        else "缺少 .gitattributes 或未声明 `tests/ export-ignore`",
+    )
+
     # ---------------------------------------------------------------
     # 7. 工作区卫生：不得残留 AstrBot 运行期目录
     # ---------------------------------------------------------------

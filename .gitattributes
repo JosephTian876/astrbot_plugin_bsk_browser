@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.py text eol=lf
+*.png binary
+
+# 发版归档瘦身：排除非运行时重型架构图、测试与 CI 文件（保留 logo.png 供市场与面板展示）
+docs/architecture.html export-ignore
+docs/architecture.json export-ignore
+docs/architecture.png export-ignore
+tests/ export-ignore
+.github/ export-ignore
