@@ -6,7 +6,7 @@
 #      （star_manager.py:359；文件不存在时会直接跳过）。
 #      留一个空文件可以明确表达"确实没有依赖"，而不是"作者忘了写"。
 #
-# 具体用到的标准库：asyncio、contextlib、dataclasses、json、logging、
+# 具体用到的标准库：asyncio、contextlib、dataclasses、json、
 # os、re、shutil、subprocess、tempfile、threading、time、typing、pathlib
 #
 # 唯一的外部程序依赖是 `bsk`（腾讯 BrowserSkill 的命令行工具），

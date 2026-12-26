@@ -384,20 +384,36 @@ async def run() -> int:
         fake.raise_error = RuntimeError("未预期")
         # 工具函数会 astrbot_logger.exception(...) 打一条带堆栈的日志 ——
         # 那是刻意的（真出问题时得能排查），但会让本脚本输出很难读，
-        # 所以临时把该 logger 的级别提上去，只为让结果清爽。
-        import logging
+        # 所以临时把 main.astrbot_logger 替换成静默记录替身，并顺便验证日志确实被记录。
+        from unittest.mock import patch
+        import astrbot_plugin_bsk_browser.main as main_mod
 
-        plugin_logger = logging.getLogger("astrbot_plugin_bsk_browser.main")
-        previous_level = plugin_logger.level
-        plugin_logger.setLevel(logging.CRITICAL)
-        try:
+        logged_exceptions: list[tuple[tuple, dict]] = []
+
+        class _SilentLogger:
+            def debug(self, *a, **kw) -> None:
+                pass
+
+            def info(self, *a, **kw) -> None:
+                pass
+
+            def warning(self, *a, **kw) -> None:
+                pass
+
+            def error(self, *a, **kw) -> None:
+                pass
+
+            def exception(self, *a, **kw) -> None:
+                logged_exceptions.append((a, kw))
+
+        with patch.object(main_mod, "astrbot_logger", _SilentLogger()):
             unexpected = await call_tool(plugin, admin, "1+1")
-        finally:
-            plugin_logger.setLevel(previous_level)
 
         record(
             "5.3 未预期异常被吞掉并转成文本（绝不让堆栈进聊天）",
-            "RAISED" not in unexpected and "未预期" in unexpected,
+            "RAISED" not in unexpected
+            and "未预期" in unexpected
+            and len(logged_exceptions) == 1,
             unexpected[:60].replace("\n", " "),
         )
     except Exception:

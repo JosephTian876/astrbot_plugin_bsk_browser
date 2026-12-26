@@ -576,6 +576,25 @@ def _bsk_modules() -> list[Path]:
     return sorted((PROJECT / "bsk").glob("*.py"))
 
 
+def _all_repo_py_files() -> list[Path]:
+    """全仓全部 .py 文件（含 main.py、cep_bridge.py、bsk/*.py 与 tests/*.py）。"""
+    skip_dirs = {".git", "__pycache__", ".pytest_cache"}
+    return sorted(
+        p
+        for p in PROJECT.rglob("*.py")
+        if p.is_file() and not any(part in skip_dirs for part in p.parts)
+    )
+
+
+def _prod_py_files() -> list[Path]:
+    """全仓生产 .py 文件（main.py、cep_bridge.py、bsk/*.py）。"""
+    files = [PROJECT / "main.py", *_bsk_modules()]
+    cep = PROJECT / "cep_bridge.py"
+    if cep.is_file():
+        files.append(cep)
+    return sorted(files)
+
+
 def _imported_roots(tree: ast.AST) -> list[str]:
     """所有 import 语句 + 动态导入调用的根模块名。"""
     roots: list[str] = []
@@ -596,6 +615,17 @@ def _imported_roots(tree: ast.AST) -> list[str]:
     return roots
 
 
+def _imported_full_modules(tree: ast.AST) -> list[str]:
+    """所有 import / from-import 语句的完整模块路径。"""
+    mods: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            mods.extend(a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            mods.append(node.module)
+    return mods
+
+
 def _logging_attribute_uses(tree: ast.AST) -> list[str]:
     """``logging.getLogger`` 这类以 ``logging`` 为根的属性访问。"""
     found: list[str] = []
@@ -609,8 +639,26 @@ def _logging_attribute_uses(tree: ast.AST) -> list[str]:
     return found
 
 
+def _direct_builtin_calls(tree: ast.AST, names: frozenset[str]) -> list[tuple[int, str]]:
+    """查找直接调用指定内建函数（如 eval / exec / print）的位置。"""
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in names
+        ):
+            hits.append((node.lineno, node.func.id))
+    return hits
+
+
+_SYNC_HTTP_MODULES: frozenset[str] = frozenset(
+    {"requests", "urllib", "urllib3", "httpx", "http.client"}
+)
+
+
 class TestSourceLevelLayering(unittest.TestCase):
-    """静态复核：不再有内置 logging，也不再有 astrbot 依赖。
+    """静态复核：全仓零内置 logging、零 __del__、零 eval/exec、零同步 HTTP、生产零 print()。
 
     用 ``ast`` 而不是关键字搜索：注释、docstring、变量名里都可能出现
     "logging" 字样（本文件自己就到处是），关键字搜索会把它们误判成违规。
@@ -621,30 +669,81 @@ class TestSourceLevelLayering(unittest.TestCase):
         self.assertTrue((PROJECT / "bsk" / "logger.py").exists(), "bsk/logger.py 缺失")
         self.assertTrue((PROJECT / "bsk" / "paths.py").exists(), "bsk/paths.py 缺失")
 
-    def test_bsk_does_not_import_astrbot(self) -> None:
-        """分层约束：``bsk/`` 绝不 import astrbot（与 verify_release_ready 同义）。"""
+    def test_bsk_and_cep_bridge_do_not_import_astrbot(self) -> None:
+        """分层约束：``bsk/`` 与 ``cep_bridge.py`` 绝不 import astrbot。"""
         offenders: list[str] = []
-        for py in _bsk_modules():
+        targets = [*_bsk_modules()]
+        cep = PROJECT / "cep_bridge.py"
+        if cep.is_file():
+            targets.append(cep)
+        for py in targets:
             if "astrbot" in _imported_roots(_parse(py)):
-                offenders.append(py.name)
-        self.assertEqual(offenders, [], f"bsk/ 下违规 import astrbot：{offenders}")
+                offenders.append(py.relative_to(PROJECT).as_posix())
+        self.assertEqual(offenders, [], f"非 main.py 生产模块违规 import astrbot：{offenders}")
 
-    def test_bsk_does_not_import_stdlib_logging(self) -> None:
-        """审核红线：``bsk/`` 下不得出现任何形式的 ``logging`` 导入。"""
+    def test_entire_repo_does_not_import_stdlib_logging(self) -> None:
+        """市场审核红线：全仓所有 .py 文件（含 cep_bridge.py 与 tests/*.py）零 import logging。"""
         offenders: list[str] = []
-        for py in _bsk_modules():
+        for py in _all_repo_py_files():
             if "logging" in _imported_roots(_parse(py)):
-                offenders.append(py.name)
-        self.assertEqual(offenders, [], f"bsk/ 下违规 import logging：{offenders}")
+                offenders.append(py.relative_to(PROJECT).as_posix())
+        self.assertEqual(offenders, [], f"全仓违规 import logging：{offenders}")
 
-    def test_bsk_does_not_call_logging_getlogger(self) -> None:
-        """``logging.getLogger(__name__)`` 必须零命中（即使没写 import）。"""
+    def test_entire_repo_does_not_call_logging_getlogger(self) -> None:
+        """全仓所有 .py 文件零 logging.<attr> / logging.getLogger 调用。"""
         offenders: dict[str, list[str]] = {}
-        for py in _bsk_modules():
+        for py in _all_repo_py_files():
             used = _logging_attribute_uses(_parse(py))
             if used:
-                offenders[py.name] = used
-        self.assertEqual(offenders, {}, f"bsk/ 下仍在用 logging 模块：{offenders}")
+                offenders[py.relative_to(PROJECT).as_posix()] = used
+        self.assertEqual(offenders, {}, f"全仓仍在用 logging 模块：{offenders}")
+
+    def test_entire_repo_has_zero_dunder_del(self) -> None:
+        """全仓零 __del__（AstrBot 中定义 __del__ 会导致 terminate() 永不执行）。"""
+        offenders: list[str] = []
+        for py in _all_repo_py_files():
+            tree = _parse(py)
+            if any(
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == "__del__"
+                for node in ast.walk(tree)
+            ):
+                offenders.append(py.relative_to(PROJECT).as_posix())
+        self.assertEqual(offenders, [], f"全仓发现禁止的 __del__：{offenders}")
+
+    def test_entire_repo_has_zero_eval_or_exec(self) -> None:
+        """全仓零 eval() / exec() 调用。"""
+        offenders: dict[str, list[tuple[int, str]]] = {}
+        for py in _all_repo_py_files():
+            hits = _direct_builtin_calls(_parse(py), frozenset({"eval", "exec"}))
+            if hits:
+                offenders[py.relative_to(PROJECT).as_posix()] = hits
+        self.assertEqual(offenders, {}, f"全仓发现禁止的 eval/exec：{offenders}")
+
+    def test_entire_repo_has_zero_sync_http_imports(self) -> None:
+        """全仓零同步 HTTP 库导入（requests / urllib / urllib3 / httpx / http.client）。"""
+        offenders: dict[str, list[str]] = {}
+        for py in _all_repo_py_files():
+            tree = _parse(py)
+            roots = set(_imported_roots(tree))
+            full_mods = set(_imported_full_modules(tree))
+            bad = sorted(
+                m
+                for m in _SYNC_HTTP_MODULES
+                if m in roots or m in full_mods or any(fm.startswith(f"{m}.") for fm in full_mods)
+            )
+            if bad:
+                offenders[py.relative_to(PROJECT).as_posix()] = bad
+        self.assertEqual(offenders, {}, f"全仓发现同步 HTTP 库导入：{offenders}")
+
+    def test_prod_files_have_zero_print_calls(self) -> None:
+        """生产代码（main.py / cep_bridge.py / bsk/*.py）零 print() 调用。"""
+        offenders: dict[str, list[tuple[int, str]]] = {}
+        for py in _prod_py_files():
+            hits = _direct_builtin_calls(_parse(py), frozenset({"print"}))
+            if hits:
+                offenders[py.relative_to(PROJECT).as_posix()] = hits
+        self.assertEqual(offenders, {}, f"生产代码发现禁止的 print()：{offenders}")
 
     def test_main_py_does_not_import_stdlib_logging(self) -> None:
         """``main.py`` 也不再有内置 logging：它改用 ``astrbot.api.logger``。"""

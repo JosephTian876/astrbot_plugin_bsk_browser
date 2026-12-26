@@ -308,14 +308,110 @@ def main() -> int:
     print("\n--- 架构约束 ---")
 
     main_src = (PROJECT / "main.py").read_text(encoding="utf-8")
-    main_tree = ast.parse(main_src)
-
-    # C3：绝不能定义 __del__（会让 terminate 永不执行）
-    has_del = any(
-        isinstance(node, ast.FunctionDef) and node.name == "__del__"
-        for node in ast.walk(main_tree)
+    skip_py_dirs = {".git", "__pycache__", ".pytest_cache"}
+    all_py_files = sorted(
+        p
+        for p in PROJECT.rglob("*.py")
+        if p.is_file() and not any(part in skip_py_dirs for part in p.parts)
     )
-    check("main.py 未定义 __del__（C3）", not has_del, "定义 __del__ 会让 terminate() 永不执行")
+    product_files = [
+        PROJECT / "main.py",
+        *([PROJECT / "cep_bridge.py"] if (PROJECT / "cep_bridge.py").is_file() else []),
+        *sorted((PROJECT / "bsk").glob("*.py")),
+    ]
+
+    # 全仓 AST 市场审核红线扫描（覆盖 main.py、cep_bridge.py、bsk/*.py、tests/*.py）
+    del_offenders: list[str] = []
+    logging_offenders: list[str] = []
+    eval_exec_offenders: list[str] = []
+    sync_http_offenders: list[str] = []
+    sync_http_mods = {"requests", "urllib", "urllib3", "httpx", "http.client"}
+
+    for py_file in all_py_files:
+        rel = py_file.relative_to(PROJECT).as_posix()
+        try:
+            tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        except SyntaxError as exc:
+            logging_offenders.append(f"{rel}(SyntaxError: {exc})")
+            continue
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == "__del__"
+            ):
+                del_offenders.append(rel)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0]
+                    if root == "logging":
+                        logging_offenders.append(f"{rel}:{node.lineno}")
+                    if root in sync_http_mods or alias.name in sync_http_mods:
+                        sync_http_offenders.append(f"{rel}:{node.lineno}({alias.name})")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                root = node.module.split(".")[0]
+                if root == "logging":
+                    logging_offenders.append(f"{rel}:{node.lineno}")
+                if (
+                    root in sync_http_mods
+                    or node.module in sync_http_mods
+                    or any(node.module.startswith(f"{m}.") for m in sync_http_mods)
+                ):
+                    sync_http_offenders.append(f"{rel}:{node.lineno}({node.module})")
+            elif (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "logging"
+            ):
+                logging_offenders.append(f"{rel}:{node.lineno}(logging.{node.attr})")
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id in ("eval", "exec"):
+                    eval_exec_offenders.append(f"{rel}:{node.lineno}({node.func.id})")
+                fn_name = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+                if fn_name in ("import_module", "__import__"):
+                    for arg in node.args:
+                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                            if arg.value.split(".")[0] == "logging":
+                                logging_offenders.append(f"{rel}:{node.lineno}({fn_name})")
+
+    check(
+        "全仓零内置 logging / logging.getLogger（市场审核红线）",
+        not logging_offenders,
+        f"共扫 {len(all_py_files)} 个 .py 文件；违规：{sorted(set(logging_offenders))}"
+        if logging_offenders
+        else f"已扫描全仓 {len(all_py_files)} 个 .py 文件（含 cep_bridge.py 与 tests/），0 违规",
+    )
+    check(
+        "全仓未定义 __del__（C3）",
+        not del_offenders,
+        f"发现：{sorted(set(del_offenders))}" if del_offenders else "",
+    )
+    check(
+        "全仓零 eval / exec 调用",
+        not eval_exec_offenders,
+        f"发现：{sorted(set(eval_exec_offenders))}" if eval_exec_offenders else "",
+    )
+    check(
+        "全仓零同步 HTTP 库导入（requests/urllib/httpx/http.client）",
+        not sync_http_offenders,
+        f"发现：{sorted(set(sync_http_offenders))}" if sync_http_offenders else "",
+    )
+
+    prod_print_offenders: list[str] = []
+    for py_file in product_files:
+        rel = py_file.relative_to(PROJECT).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "print"
+            ):
+                prod_print_offenders.append(f"{rel}:{node.lineno}")
+    check(
+        "生产代码（main.py / cep_bridge.py / bsk/*.py）零 print()",
+        not prod_print_offenders,
+        f"发现：{prod_print_offenders}" if prod_print_offenders else "",
+    )
 
     # C2：@filter.llm_tool 必须定义在 main.py
     tool_names = re.findall(r'@filter\.llm_tool\(\s*"([^"]+)"\s*\)', main_src)
@@ -325,20 +421,20 @@ def main() -> int:
         f"发现 {len(tool_names)} 个：{tool_names}",
     )
 
-    # bsk/ 包绝不能 import astrbot（否则无法脱离框架单测）
-    bsk_dir = PROJECT / "bsk"
+    # bsk/ 包与 cep_bridge.py 绝不能 import astrbot（否则无法脱离框架单测）
+    non_main_prod = [p for p in product_files if p.name != "main.py"]
     offenders = []
-    for py in bsk_dir.glob("*.py"):
+    for py in non_main_prod:
         tree = ast.parse(py.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 if any(a.name.split(".")[0] == "astrbot" for a in node.names):
-                    offenders.append(py.name)
+                    offenders.append(py.relative_to(PROJECT).as_posix())
             elif isinstance(node, ast.ImportFrom):
                 if node.module and node.module.split(".")[0] == "astrbot":
-                    offenders.append(py.name)
+                    offenders.append(py.relative_to(PROJECT).as_posix())
     check(
-        "bsk/ 包不 import astrbot（分层约束）",
+        "bsk/ 包与 cep_bridge.py 不 import astrbot（分层约束）",
         not offenders,
         f"违反：{sorted(set(offenders))}" if offenders else "",
     )
@@ -553,7 +649,6 @@ def main() -> int:
         string_token_types.add(tokenize.FSTRING_MIDDLE)
 
     MARKS = (BOLD, STAR)
-    product_files = [PROJECT / "main.py", *sorted((PROJECT / "bsk").glob("*.py"))]
     offenders = []
     for py_file in product_files:
         src = py_file.read_text(encoding="utf-8")
