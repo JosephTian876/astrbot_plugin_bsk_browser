@@ -23,9 +23,11 @@ from .models import PageObservation, PageRef
 
 __all__ = [
     "is_vom_diff",
+    "is_vom_v2",
     "parse_observation",
     "parse_state_header",
     "parse_vom_text",
+    "render_native_vom",
     "summarize",
 ]
 
@@ -50,7 +52,10 @@ MAX_LINE_CHARS = 400
 """摘要里单行正文的最大长度。"""
 
 MAX_REFS_SHOWN = 40
-"""摘要里最多列出多少个元素。"""
+"""旧版摘要模式（legacy_summary）里最多列出多少个元素；原生透传模式不截断元素数量。"""
+
+DEFAULT_SUMMARY_CHARS = 8000
+"""页面渲染的默认字符上限（VOM v2 原生模式下传入 0 表示不二次截断，信任 bsk 原生预算）。"""
 
 TRUNCATION_NOTE = "……（页面内容过长，已截断）"
 
@@ -301,6 +306,29 @@ def is_vom_diff(text: str) -> bool:
     return False
 
 
+def is_vom_v2(text: str) -> bool:
+    """判断文本是否为 bsk 0.7.x 原生 VOM v2 树（``@vom 2`` 或带 ``[state ...]`` 的紧凑树）。"""
+    if not isinstance(text, str) or not text:
+        return False
+    saw_state = False
+    for line in text[:4096].splitlines()[:12]:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("@vom-diff"):
+            return False
+        if stripped.startswith("@vom "):
+            parts = stripped.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1]) >= 2
+            return False
+        if _RE_STATE_HEADER.match(stripped):
+            saw_state = True
+            continue
+        break
+    return saw_state
+
+
 def parse_state_header(text: str) -> dict[str, str]:
     """解析 VOM v2 / 紧凑输出顶部的 ``[state ... obs=oN url="..."]`` 状态头。"""
     if not isinstance(text, str) or not text:
@@ -501,18 +529,105 @@ def _summarize_vom_diff(
     return result
 
 
+def render_native_vom(
+    text: str,
+    title: str = "",
+    *,
+    max_chars: int = 0,
+) -> str:
+    """原生透传 bsk 0.7.x 的 VOM v2 / ``@vom-diff 1`` 文本。
+
+    保留完整的树状缩进、``[state ...]`` 紧凑头、全部 ``@eN`` 元素（不按 40 个截断）、
+    ``[field: ...]`` / ``[ctx: ...]`` 注解以及尾部 ``bsk`` 恢复提示：
+    - ``max_chars <= 0``：不做插件侧二次截断，直接信任 bsk 自身 4–6 KiB 紧凑预算
+      （仅保留 ``MAX_TEXT_CHARS`` 防止畸形超大载荷拖垮内存）；
+    - ``max_chars > 0``：仅在原文超出 ``max_chars`` 时做整行温和截断，确保不超预算。
+    """
+    if not isinstance(text, str):
+        text = ""
+    if title is None:
+        title = ""
+    elif not isinstance(title, str):
+        title = str(title)
+    safe_title = _sanitize(title).strip()
+
+    cleaned_lines = [
+        _sanitize(raw_line).rstrip()
+        for raw_line in text[:MAX_TEXT_CHARS].splitlines()[:MAX_LINES]
+    ]
+    # 去掉首尾多余空行，同时完整保留树内缩进。
+    while cleaned_lines and not cleaned_lines[0]:
+        cleaned_lines.pop(0)
+    while cleaned_lines and not cleaned_lines[-1]:
+        cleaned_lines.pop()
+
+    if not cleaned_lines:
+        return f"标题：{safe_title}" if safe_title else ""
+
+    rendered = "\n".join(cleaned_lines)
+
+    try:
+        limit = int(max_chars)
+    except (TypeError, ValueError):
+        limit = 0
+    if limit <= 0 or len(rendered) <= limit:
+        return rendered
+
+    # 超出显式上限时按整行截断；若空间充足且尾部有 bsk 恢复提示行（[hint/view/save...]），尽量保留。
+    note_cost = len(TRUNCATION_NOTE) + 1
+    if limit <= note_cost:
+        return rendered[:limit]
+
+    budget = limit - note_cost
+    kept: list[str] = []
+    used = 0
+    for line in cleaned_lines:
+        cost = len(line) + (1 if kept else 0)
+        if used + cost > budget:
+            break
+        kept.append(line)
+        used += cost
+
+    if not kept:
+        return rendered[: max(0, budget)] + "\n" + TRUNCATION_NOTE
+
+    out = "\n".join(kept) + "\n" + TRUNCATION_NOTE
+    return out[:limit] if len(out) > limit else out
+
+
 def summarize(
     text: str,
     title: str,
     refs: list[PageRef],
     *,
-    max_chars: int = 3000,
+    max_chars: int = DEFAULT_SUMMARY_CHARS,
+    mode: str = "legacy_summary",
 ) -> str:
-    """生成给 LLM 看的紧凑页面摘要（兼容 VOM v1、VOM v2 与 ``@vom-diff 1``）。"""
+    """生成给 LLM 看的页面文本（支持 VOM v2 原生透传与旧版中文摘要两种模式）。
+
+    Args:
+        text: ``observe`` / ``sync`` / ``open`` 的原始 VOM 文本。
+        title: 页面标题。
+        refs: 解析出的可交互元素列表。
+        max_chars: 字符上限。``legacy_summary`` 模式下 ``<= 0`` 返回空串；
+            ``native`` 模式下 ``<= 0`` 表示不二次截断、完全信任 bsk 原生预算。
+        mode: ``"legacy_summary"``（默认，保持历史直接调用兼容）、
+            ``"native"``（始终原生透传）或 ``"auto"``（VOM v2 / ``@vom-diff`` 走原生透传，VOM v1 走摘要）。
+    """
+    norm_mode = (mode or "legacy_summary").strip().lower()
+    if norm_mode == "native" or (
+        norm_mode == "auto" and (is_vom_v2(text) or is_vom_diff(text))
+    ):
+        try:
+            native_limit = int(max_chars)
+        except (TypeError, ValueError):
+            native_limit = DEFAULT_SUMMARY_CHARS
+        return render_native_vom(text, title, max_chars=max(0, native_limit))
+
     try:
         limit = int(max_chars)
     except (TypeError, ValueError):
-        limit = 3000
+        limit = DEFAULT_SUMMARY_CHARS
     if limit <= 0:
         return ""
 

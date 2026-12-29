@@ -73,7 +73,11 @@ class TestDefaults(unittest.TestCase):
         self.assertEqual(s.session_scope, "umo")
         self.assertEqual(s.idle_release_sec, 240.0)
         self.assertEqual(s.screenshot_dir, "")
-        self.assertEqual(s.max_page_chars, 3000)
+        self.assertEqual(s.max_page_chars, 8000)
+        self.assertEqual(s.vom_render_mode, "native")
+        self.assertEqual(s.controller_name, "")
+        self.assertEqual(s.controller_color, "")
+        self.assertEqual(s.controller_project, "")
 
     def test_timeout_below_astrbot_limit(self) -> None:
         """默认超时必须明显小于 AstrBot 的 120 秒工具调用上限。"""
@@ -270,11 +274,12 @@ class TestClampingBounds(unittest.TestCase):
         self.assertEqual(parse_settings({"max_sessions": 1}).max_sessions, 1)
 
     def test_max_page_chars_clamped(self) -> None:
-        self.assertEqual(parse_settings({"max_page_chars": 999999}).max_page_chars, 20000)
-        self.assertEqual(parse_settings({"max_page_chars": 0}).max_page_chars, 200)
+        self.assertEqual(parse_settings({"max_page_chars": 999999}).max_page_chars, 50000)
+        # 0 表示信任 bsk 原生预算不做二次截断
+        self.assertEqual(parse_settings({"max_page_chars": 0}).max_page_chars, 0)
         self.assertEqual(parse_settings({"max_page_chars": -1}).max_page_chars, 200)
         self.assertEqual(parse_settings({"max_page_chars": 200}).max_page_chars, 200)
-        self.assertEqual(parse_settings({"max_page_chars": 20000}).max_page_chars, 20000)
+        self.assertEqual(parse_settings({"max_page_chars": 50000}).max_page_chars, 50000)
 
 
 class TestSessionScope(unittest.TestCase):
@@ -654,7 +659,7 @@ class TestConfSchemaFile(unittest.TestCase):
             "command_timeout_sec": (cfg.COMMAND_TIMEOUT_MIN_SEC, cfg.COMMAND_TIMEOUT_MAX_SEC),
             "idle_release_sec": (cfg.IDLE_RELEASE_MIN_SEC, cfg.IDLE_RELEASE_MAX_SEC),
             "max_sessions": (cfg.MAX_SESSIONS_MIN, cfg.MAX_SESSIONS_MAX),
-            "max_page_chars": (cfg.MAX_PAGE_CHARS_MIN, cfg.MAX_PAGE_CHARS_MAX),
+            "max_page_chars": (0, cfg.MAX_PAGE_CHARS_MAX),
         }
         for key, (low, high) in expected_bounds.items():
             with self.subTest(key=key):
@@ -750,7 +755,7 @@ class TestMetadataFile(unittest.TestCase):
     def test_version_is_semver_like(self) -> None:
         # 刻意钉死具体版本号：市场端对 metadata.yaml 的 version 与已提交版本记录
         # 做精确相等校验，改版本必须是有意识的动作，不能让任何 x.y.z 静默通过。
-        self.assertEqual(self.meta["version"], "0.6.0")
+        self.assertEqual(self.meta["version"], "0.7.0")
 
 
 if __name__ == "__main__":

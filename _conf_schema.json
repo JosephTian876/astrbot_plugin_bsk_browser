@@ -99,15 +99,43 @@
     "hint": "留空即可，默认存在插件数据目录下的 sessions.json。用于记录插件自己创建的窗口，万一 AstrBot 意外崩溃，下次启动时能精确回收这些窗口而不会误关其他程序的浏览器会话。"
   },
   "max_page_chars": {
-    "description": "单次返回的页面文字上限",
+    "description": "单次返回的页面文字上限（0 表示不二次截断）",
     "type": "int",
-    "default": 3000,
+    "default": 8000,
     "slider": {
-      "min": 200,
-      "max": 20000,
-      "step": 100
+      "min": 0,
+      "max": 50000,
+      "step": 200
     },
-    "hint": "读网页时最多把多少字符交给模型。默认 3000 字兼顾速度与费用；需要读长文章时可调大（最高 20000）。也可以让机器人使用同步过滤（find）或结构化读取（read / extract）精准提取，更省上下文。"
+    "hint": "读网页时最多把多少字符交给模型。bsk 0.7.1+ 已自带 4–6 KiB 智能折叠与增量 diff，默认 8000 字即可完整透传原生 VOM v2（设为 0 表示完全信任 bsk 原生预算不做二次截断）；需要限制长文输出时可调小（正数范围 200–50000）。"
+  },
+  "vom_render_mode": {
+    "description": "页面 VOM 渲染模式",
+    "type": "string",
+    "default": "native",
+    "options": [
+      "native",
+      "legacy_summary"
+    ],
+    "hint": "native（默认）：对 bsk 0.7.x 的 VOM v2 与 @vom-diff 1 原生透传缩进树、全部元素编号（不再硬截 40 个）与尾部恢复提示；legacy_summary：使用旧版中文平铺摘要。"
+  },
+  "controller_name": {
+    "description": "浏览器控制条显示名称（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "在浏览器控制条与标签徽章上显示的代理名称（1–80 字符）。留空时若已联动陪伴小屋 CEP v2，会自动读取当前角色公开昵称；独立运行时可自定义例如「我的助手」。"
+  },
+  "controller_color": {
+    "description": "浏览器控制条徽章颜色（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "十六进制颜色值，形如 #2563eb（需配合显示名称生效）。留空时优先读取 CEP 角色主题色，否则由 bsk 自动分配稳定区分色。"
+  },
+  "controller_project": {
+    "description": "浏览器控制条项目标签（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "显示在代理名称旁的项目标识（1–120 字符，如 AstrBot）。留空且启用控制条名称时默认不附加额外标签。"
   },
   "legacy_tools": {
     "description": "同时注册旧版兼容工具",

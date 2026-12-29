@@ -751,6 +751,97 @@ class SessionManager:
     # 公开 API
     # ------------------------------------------------------------------
 
+    def has_live_session(self, key: str) -> bool:
+        """判断指定 key 当前是否已有存活会话（纯内存检查，不拉起子进程）。"""
+        entry = self._entries.get(key)
+        return entry is not None and not entry.closed and entry.session.is_valid()
+
+    async def open_with_session(
+        self,
+        key: str,
+        url: str,
+        *,
+        open_args: Sequence[str] = (),
+        browser: str = "",
+        focus: bool = False,
+        timeout: float | None = None,
+    ) -> tuple[BskSession | None, BskResult]:
+        """单次子进程优化入口：合并冷启动建会 + 导航 + 紧凑同步（``bsk open``）。
+
+        - 若 ``key`` 已有存活会话：直接执行 ``bsk open <url> --session <sid> ...``（1 次子进程）；
+        - 若 ``key`` 尚无会话：直接以单条 ``bsk open <url> ... --json`` 一步建会并打开网页，
+          将返回的 ``session_id`` 写入槽位、落盘 journal 并缓存协作凭证（减少 60%–80% 子进程开销）；
+        - 若底层 bsk（旧版或极简测试替身）未在 ``open`` 回执中返回 ``session_id``，
+          返回 ``(None, result)`` 由调用方平滑回退到 ``acquire() + open --session``。
+        """
+        self._ensure_open()
+        effective_timeout = (
+            float(timeout) if timeout is not None else self._command_timeout
+        )
+        extra = [str(item) for item in open_args]
+
+        async with self._locked_entry(key) as entry:
+            if entry.session.is_valid():
+                if entry.session.uncertain:
+                    self._counters["uncertain_blocks"] += 1
+                    raise self._uncertain_error(entry.session)
+                self._touch(entry)
+                sid = entry.session.session_id
+                argv = ["open", url, *extra, "--session", sid, "--json"]
+                try:
+                    result = await self._runner.run_or_raise(
+                        argv, timeout=effective_timeout
+                    )
+                except BskSessionGone:
+                    if entry.closed:
+                        raise
+                    self._counters["not_found_rebuilds"] += 1
+                    entry.session.session_id = ""
+                else:
+                    self._invalidate_tab_receipt(entry, None)
+                    self._ingest_response_receipt(entry, result.data, requested_tab_id=None)
+                    entry.had_sync = True
+                    entry.bootstrap_blank = False
+                    self._touch(entry)
+                    return entry.session, result
+
+            # 冷启动单次 bsk open：一次子进程完成建会 + 导航 + 稳定观察。
+            resolved_browser = (browser or "").strip() or await self._resolve_browser_instance()
+            cold_argv = ["open", url]
+            cold_argv.append("--focus" if focus else "--no-focus")
+            if resolved_browser:
+                cold_argv += ["--browser", resolved_browser]
+            cold_argv += [*extra, "--json"]
+
+            result = await self._runner.run_or_raise(
+                cold_argv, timeout=max(effective_timeout, self._start_timeout)
+            )
+            data = result.data if isinstance(result.data, dict) else {}
+            fresh = BskSession.from_json(data)
+            if not fresh.is_valid():
+                return None, result
+
+            if not fresh.browser_instance_id and resolved_browser:
+                fresh.browser_instance_id = resolved_browser
+            self._journal_add(fresh)
+            if entry.closed:
+                with contextlib.suppress(Exception):
+                    await self._stop_session_id(fresh.session_id)
+                raise BskError(
+                    f"会话槽位 {entry.key} 在打开网页期间被释放",
+                    friendly="浏览器会话已被释放，请重新发起这次操作。",
+                    code="session_released",
+                )
+
+            _adopt(entry.session, fresh)
+            self._reset_coop_state(entry)
+            self._ingest_response_receipt(entry, data, requested_tab_id=None)
+            entry.had_sync = True
+            entry.bootstrap_blank = False
+            entry.last_used = self._clock()
+            self._counters["started"] += 1
+            return entry.session, result
+
     async def acquire(self, key: str, *, start_args: Sequence[str] = ()) -> BskSession:
         """获取（必要时创建）某个 key 的会话。
 
@@ -1669,9 +1760,18 @@ class SessionManager:
             BskError: 启动失败，或返回里没有 session_id（协议异常）。
             BskStartCancelled: 这次启动已被取消（``code="cancelled"``）。
         """
-        args = ["session", "start", "--no-focus", "--json"]
+        has_focus_flag = any(
+            str(item) in ("--focus", "--no-focus") for item in start_args
+        )
+        args = ["session", "start"]
+        if not has_focus_flag:
+            args.append("--no-focus")
+        args.append("--json")
         browser_id = await self._resolve_browser_instance()
-        if browser_id:
+        if browser_id and not any(
+            str(item) == "--browser" or str(item).startswith("--browser=")
+            for item in start_args
+        ):
             # 必须用 instance_id：实测 label 经常是空串，拿它选浏览器会选错。
             args += ["--browser", browser_id]
         if start_args:
@@ -2037,11 +2137,11 @@ class SessionManager:
             entry.bootstrap_blank = False
 
     @staticmethod
-    def _error_context_valid(exc: BskError) -> bool | None:
-        """检查上游错误载荷（PR #944）是否声明控制上下文仍可复用（``context_valid``）。"""
+    def _error_payload_nodes(exc: BskError) -> list[dict[str, Any]]:
+        """收集错误载荷中可能承载 ``context_valid`` / ``observation_valid`` 的字典节点。"""
         payload = getattr(exc, "data", None)
         if not isinstance(payload, dict):
-            return None
+            return []
         nodes: list[dict[str, Any]] = [payload]
         for key in ("data", "error", "stopped"):
             sub = payload.get(key)
@@ -2054,12 +2154,27 @@ class SessionManager:
                         nodes.append(sub_err["data"])
                 if isinstance(sub.get("data"), dict):
                     nodes.append(sub["data"])
+        return nodes
+
+    @classmethod
+    def _error_context_valid(cls, exc: BskError) -> bool | None:
+        """检查上游错误载荷（PR #944）是否声明控制上下文仍可复用（``context_valid``）。"""
+        nodes = cls._error_payload_nodes(exc)
         for node in nodes:
             if isinstance(node.get("context_valid"), bool):
                 return node["context_valid"]
         for node in nodes:
             if node.get("dispatched") is False or node.get("press_sent") is False:
                 return True
+        return None
+
+    @classmethod
+    def _error_observation_valid(cls, exc: BskError) -> bool | None:
+        """检查上游错误载荷（PR #944）是否声明严格观察凭证仍可复用（``observation_valid``）。"""
+        nodes = cls._error_payload_nodes(exc)
+        for node in nodes:
+            if isinstance(node.get("observation_valid"), bool):
+                return node["observation_valid"]
         return None
 
     def _handle_coop_error(
@@ -2071,22 +2186,35 @@ class SessionManager:
         used_receipt: CoopReceipt | None,
         used_bootstrap: bool,
     ) -> None:
-        """命令失败后按错误原因清理失效的本地凭证，避免下一次继续带死凭证。"""
+        """命令失败后按错误原因及 ``context_valid`` / ``observation_valid`` 精确更新本地凭证。"""
         if exc.code == CODE_USER_ABORTED:
             entry.coop_receipts.clear()
             return
         ctx_valid = self._error_context_valid(exc)
+        obs_valid = self._error_observation_valid(exc)
+
         if exc.reason in ("target_moved", "target_covered"):
             if ctx_valid is False:
                 self._invalidate_tab_receipt(entry, tab_id)
-            elif ctx_valid is True and used_receipt is not None:
-                # 上游 PR #944：派发前拒绝且声明控制上下文有效，保留可复用凭证避免多余重同步。
-                used_receipt.context_consumed = False
+                return
+            if used_receipt is not None:
+                if ctx_valid is True:
+                    # 上游 PR #944：派发前拒绝且声明控制上下文有效，保留可复用凭证避免多余重同步。
+                    used_receipt.context_consumed = False
+                if obs_valid is True:
+                    used_receipt.observation_consumed = False
+                elif obs_valid is False:
+                    used_receipt.observation_consumed = True
             return
+
         if exc.reason in COOPERATION_INVALIDATING_REASONS:
             if ctx_valid is True:
                 if used_receipt is not None:
                     used_receipt.context_consumed = False
+                    if obs_valid is True:
+                        used_receipt.observation_consumed = False
+                    elif obs_valid is False:
+                        used_receipt.observation_consumed = True
                 return
             self._invalidate_tab_receipt(entry, tab_id)
             if used_bootstrap and exc.reason in (
@@ -2095,11 +2223,25 @@ class SessionManager:
             ):
                 entry.bootstrap_blank = False
             return
+
         if (
             exc.reason in ("observation_required", "observation_changed")
             and used_receipt is not None
         ):
-            used_receipt.observation_consumed = True
+            used_receipt.observation_consumed = obs_valid is not True
+            return
+
+        # 通用前派发拒绝兜底：上游显式返回 context_valid / observation_valid 时同步落地。
+        if used_receipt is not None:
+            if ctx_valid is False:
+                self._invalidate_tab_receipt(entry, tab_id)
+                return
+            if ctx_valid is True:
+                used_receipt.context_consumed = False
+            if obs_valid is True:
+                used_receipt.observation_consumed = False
+            elif obs_valid is False:
+                used_receipt.observation_consumed = True
 
     async def _request_command(
         self, args: list[str], *, request_id: str

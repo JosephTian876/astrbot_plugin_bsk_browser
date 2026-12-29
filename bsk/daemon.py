@@ -24,11 +24,16 @@ from .runner import BskRunner, _subprocess_kwargs
 
 __all__ = [
     "DaemonSupervisor",
+    "RECOMMENDED_BSK_VERSION",
+    "RECOMMENDED_BSK_VERSION_STR",
     "check_version_health",
     "is_protocol_compatible",
     "parse_protocol_version",
     "parse_semver",
 ]
+
+RECOMMENDED_BSK_VERSION: tuple[int, int, int] = (0, 7, 1)
+RECOMMENDED_BSK_VERSION_STR: str = "0.7.1"
 
 _SEMVER_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 _PROTO_RE = re.compile(r"(\d+)(?:\.(\d+))?")
@@ -76,6 +81,12 @@ def check_version_health(
     cli_ver = parse_semver(cli_version)
     daemon_ver_raw = str(status_data.get("daemon_version") or "").strip()
     daemon_ver = parse_semver(daemon_ver_raw)
+
+    if cli_ver is not None and cli_ver < RECOMMENDED_BSK_VERSION:
+        warnings.append(
+            f"本机 bsk 版本（{'.'.join(map(str, cli_ver))}）低于插件推荐版本 {RECOMMENDED_BSK_VERSION_STR}。"
+            "建议在终端执行 `bsk update --yes` 与 `bsk daemon restart` 以获得完整 VOM v2、紧凑 diff 与协议稳定性修复。"
+        )
 
     if cli_ver is not None and daemon_ver is not None and cli_ver != daemon_ver:
         warnings.append(
@@ -177,15 +188,45 @@ class DaemonSupervisor:
         runner: BskRunner,
         *,
         session_idle_sec: float = 300.0,
-        daemon_idle: str = "never",
+        daemon_idle: str = "auto",
         logger: LoggerLike | None = None,
     ) -> None:
         self._runner = runner
         self._session_idle_sec = max(60, int(session_idle_sec))
-        self._daemon_idle = (daemon_idle or "never").strip()
+        self._daemon_idle = (daemon_idle or "auto").strip()
         self._logger = logger or NULL_LOGGER
         self._proc: asyncio.subprocess.Process | None = None
+        self._start_lock = asyncio.Lock()
         self.last_probe_code: str = ""
+        self.self_healed: bool = False
+
+    async def _resolve_daemon_idle(self) -> str:
+        """按本机 bsk 版本自适应 ``--daemon-idle``：``>=0.7.1`` 用 ``never``，旧版用 ``24h``。"""
+        if self._daemon_idle and self._daemon_idle.lower() != "auto":
+            return self._daemon_idle
+        try:
+            res = await self._runner.run(["--version"], timeout=3.0, expect_json=False)
+            ver = parse_semver(res.stdout) if res.ok and res.stdout else None
+            if ver is not None and ver < (0, 7, 1):
+                return "24h"
+        except Exception:  # noqa: BLE001
+            pass
+        return "never"
+
+    async def recover_from_breakaway(self, *, ready_timeout: float = 5.0) -> bool:
+        """Windows ``os error 5`` / Job Object breakaway 守护自愈入口（并发安全，仅拉起一次）。"""
+        async with self._start_lock:
+            if self.owns_process:
+                return True
+            self._logger.warning(
+                "检测到 Windows Job Object breakaway（os error 5），正在自动切换前台守护自愈模式启动 bsk daemon…"
+            )
+            started = await self._ensure_started_unlocked(ready_timeout=ready_timeout)
+            if started:
+                self.self_healed = True
+                return True
+            # 若外部 daemon 刚刚就绪，也允许调用方重试一次。
+            return await self._probe_running()
 
     @property
     def owns_process(self) -> bool:
@@ -226,6 +267,10 @@ class DaemonSupervisor:
             ``True`` 表示本次由托管器新拉起了前台 daemon；
             ``False`` 表示已有外部 daemon 在运行或启动未能完成。
         """
+        async with self._start_lock:
+            return await self._ensure_started_unlocked(ready_timeout=ready_timeout)
+
+    async def _ensure_started_unlocked(self, *, ready_timeout: float = 5.0) -> bool:
         if self.owns_process:
             return True
         if await self._probe_running():
@@ -238,6 +283,7 @@ class DaemonSupervisor:
             self._logger.warning("无法启动托管 daemon（未找到 bsk）：%r", exc)
             return False
 
+        daemon_idle_val = await self._resolve_daemon_idle()
         argv = [
             exe,
             "daemon",
@@ -246,11 +292,11 @@ class DaemonSupervisor:
             "--session-idle",
             f"{self._session_idle_sec}s",
             "--daemon-idle",
-            self._daemon_idle,
+            daemon_idle_val,
         ]
         env = dict(os.environ)
         env["BSK_SESSION_IDLE"] = f"{self._session_idle_sec}s"
-        env["BSK_DAEMON_IDLE"] = self._daemon_idle
+        env["BSK_DAEMON_IDLE"] = daemon_idle_val
 
         try:
             self._proc = await asyncio.create_subprocess_exec(

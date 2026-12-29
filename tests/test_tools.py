@@ -165,7 +165,7 @@ EXPECTED_ACTIONS = {
     ),
     "bsk_video": ("start", "status", "stop", "save", "list", "discard"),
     "bsk_record": ("start", "stop"),
-    "bsk_recipe": ("list", "show", "draft", "run", "rm"),
+    "bsk_recipe": ("list", "show", "draft", "save", "run", "rm"),
 }
 
 

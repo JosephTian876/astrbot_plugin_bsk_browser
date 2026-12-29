@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from pathlib import Path
 from typing import Any
 
@@ -1146,7 +1147,7 @@ class BskBrowserPlugin(Star):
         key = str(args.get("session") or "").strip() or self._key(event)
 
         if tool == "bsk_session":
-            return await self._run_session(key, action, args)
+            return await self._run_session(key, action, args, event=event)
         if tool == "bsk_page":
             return await self._run_page(key, action, args)
         if tool == "bsk_inspect":
@@ -1171,18 +1172,67 @@ class BskBrowserPlugin(Star):
             return await self._run_recipe(key, action, args)
         return await self._run_assist(key, action, args)
 
+    async def _resolve_controller_badge(
+        self, args: dict[str, Any], event: Any = None
+    ) -> tuple[str, str, str]:
+        """解析本次会话控制条徽章（调用显式参数 > 插件配置 > CEP v2 当前角色身份）。"""
+        agent_name = str(args.get("agent_name") or "").strip()
+        project = str(args.get("project") or "").strip()
+        color = str(args.get("controller_color") or "").strip()
+
+        if not agent_name:
+            agent_name = str(getattr(self.settings, "controller_name", "") or "").strip()
+        if not project:
+            project = str(getattr(self.settings, "controller_project", "") or "").strip()
+        if not color:
+            color = str(getattr(self.settings, "controller_color", "") or "").strip()
+
+        if not agent_name and event is not None:
+            resolver = getattr(self._cep_bridge, "resolve_controller_identity", None)
+            if callable(resolver):
+                try:
+                    sender = str(event.get_sender_id() or "").strip()
+                except Exception:  # noqa: BLE001
+                    sender = ""
+                try:
+                    platform_id = str(getattr(event, "get_platform_id", lambda: "")() or "").strip()
+                except Exception:  # noqa: BLE001
+                    platform_id = ""
+                if sender:
+                    try:
+                        ident = await resolver(user_id=sender, platform_id=platform_id)
+                        if isinstance(ident, dict):
+                            agent_name = str(ident.get("agent_name") or "").strip()
+                            if not project:
+                                project = str(ident.get("project") or "").strip()
+                            if not color:
+                                color = str(ident.get("controller_color") or "").strip()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        if not agent_name:
+            return "", "", ""
+        return agent_name, project, color
+
     # --- bsk_session ---------------------------------------------------
 
-    async def _run_session(self, key: str, action: str, args: dict) -> str:
-        """bsk_session 的 start / stop / list 三个分支。"""
+    async def _run_session(
+        self, key: str, action: str, args: dict, *, event: Any = None
+    ) -> str:
+        """bsk_session 的全部子动作路由。"""
         if action == "start":
+            agent_name, project, color = await self._resolve_controller_badge(args, event)
             info = await self.service.start_session(
                 url=args.get("url", ""),
                 width=args.get("width"),
                 height=args.get("height"),
                 no_focus=args.get("no_focus", False),
+                focus=bool(args.get("focus", False)),
                 browser=args.get("browser", ""),
                 device=args.get("device", ""),
+                agent_name=agent_name,
+                project=project,
+                controller_color=color,
                 key=key,
             )
             lines = [f"已启动浏览器会话：{info.get('session_id') or '(未返回 ID)'}"]
@@ -1192,13 +1242,14 @@ class BskBrowserPlugin(Star):
                 lines.append(f"浏览器实例：{info['browser_instance_id']}")
             if info.get("device"):
                 lines.append(f"设备模拟：{info['device']}")
-            # 如实说明 no_focus 当前无效果 —— 裁决 6：本插件**始终**在后台
-            # 打开会话，模型传 false 不会生效。不说明的话它会以为自己控制住了，
-            # 于是下次遇到"窗口抢焦点"的问题还会继续传这个参数。
-            lines.append(
-                "浏览器窗口是在后台打开的（本插件始终不抢焦点，"
-                "no_focus 这一项目前无效果）。"
-            )
+            if info.get("agent_name"):
+                lines.append(f"控制条身份：{info['agent_name']}")
+            if info.get("focus"):
+                lines.append("浏览器窗口已按要求弹到前台。")
+            else:
+                lines.append(
+                    "浏览器窗口是在后台打开的（默认不抢焦点；如需前台弹出请传 focus=true）。"
+                )
             lines.append("接下来可以直接用 bsk_page / bsk_inspect 等工具操作这一页。")
             return "\n".join(lines)
 
@@ -1222,6 +1273,7 @@ class BskBrowserPlugin(Star):
             return self._render_browsers(browsers)
 
         if action == "open":
+            agent_name, project, color = await self._resolve_controller_badge(args, event)
             res = await self.service.open_url(
                 key,
                 args["url"],
@@ -1229,6 +1281,10 @@ class BskBrowserPlugin(Star):
                 incognito=args.get("incognito", False),
                 width=args.get("width"),
                 height=args.get("height"),
+                focus=bool(args.get("focus", False)),
+                agent_name=agent_name,
+                project=project,
+                controller_color=color,
                 wait_until=args.get("wait_until", "load"),
                 wait_for=args.get("wait_for", ""),
                 wait_not=args.get("wait_not", ""),
@@ -1362,7 +1418,11 @@ class BskBrowserPlugin(Star):
                 text = json.dumps(data, ensure_ascii=False, indent=2)
             except (TypeError, ValueError):
                 text = repr(data)
-        limit = max(500, int(getattr(self.settings, "max_page_chars", 3000) or 3000))
+        raw_limit = getattr(self.settings, "max_page_chars", 8000)
+        if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and raw_limit == 0:
+            limit = 64000
+        else:
+            limit = max(500, int(raw_limit or 8000))
         if len(text) > limit:
             return text[:limit] + f"\n……（内容共 {len(text)} 字符，已按上限 {limit} 字符截断）"
         return text
@@ -1791,6 +1851,8 @@ class BskBrowserPlugin(Star):
             site=args.get("site", ""),
             params=args.get("params"),
             description=args.get("description", ""),
+            recipe_doc=args.get("recipe"),
+            file_ref=args.get("file", ""),
             use_session=args.get("use_session", False),
             keep_session=args.get("keep_session", False),
             checked_run_id=args.get("checked_run_id", ""),
@@ -2109,28 +2171,23 @@ class BskBrowserPlugin(Star):
     # --- bsk_interact --------------------------------------------------
 
     async def _run_interact(self, key: str, action: str, args: dict) -> str:
-        """bsk_interact 的 9 个分支，全部走 ``service.interact`` 一个入口。"""
+        """bsk_interact 的全部分支，支持 sync_after / until_visible 一次操作合并同步。"""
         opts = {
             name: value
             for name, value in args.items()
             if name not in ("action", "tab_id")
         }
-        # 【裁决 1】**必须**在这里改名，且只能是这里。
-        #
-        # 校验层输出的键是 ``key``（对齐 DSH 的公共参数名，模型看到的就是它），
-        # 而 ``service.interact(self, key, action, ...)`` 的 ``key`` 已经是
-        # **会话键**。Python 的形参绑定不允许两个 ``key`` 共存：
-        #
-        #     interact(k, "press", key="Enter")
-        #     -> TypeError: got multiple values for argument 'key'
-        #
-        # 把会话键改成传关键字也一样撞（换成 action 那一侧）。所以改名只能
-        # 发生在**调用之前**，service 内部救不了自己。
         if action == "press":
             opts["press_key"] = opts.pop("key")
         result = await self.service.interact(
             key, action, tab_id=args.get("tab_id"), **opts
         )
+        if result.get("synced"):
+            if result.get("partial_failure"):
+                return self._render_plan_partial_failure(
+                    f"交互操作（{action}）未完成", result
+                )
+            return self._render_sync_payload(f"已执行 {action} 并同步页面", result)
         return self._render_interact(action, result)
 
     @staticmethod
@@ -2394,13 +2451,84 @@ class BskBrowserPlugin(Star):
         """
         return await self._dispatch("bsk_page", event, kwargs)
 
+    def _provider_supports_vision(self, event: Any) -> bool:
+        """探测当前聊天会话所用的模型 Provider 是否支持图片视觉输入。"""
+        get_provider = getattr(self.context, "get_using_provider", None)
+        if not callable(get_provider):
+            return False
+        umo = ""
+        try:
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
+        except Exception:  # noqa: BLE001
+            umo = ""
+        try:
+            provider = get_provider(umo=umo) if umo else get_provider()
+        except TypeError:
+            try:
+                provider = get_provider()
+            except Exception:  # noqa: BLE001
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+        if provider is None:
+            return False
+        cfg = getattr(provider, "provider_config", None)
+        if isinstance(cfg, dict):
+            modalities = cfg.get("modalities")
+            if isinstance(modalities, (list, tuple, set, frozenset)) and modalities:
+                return any(str(m).strip().lower() == "image" for m in modalities)
+        return True
+
+    @staticmethod
+    def _detect_image_mime(data: bytes) -> str:
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if data.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp"
+        return "image/png"
+
+    async def _build_screenshot_llm_result(
+        self, payload: Any, message: str, *, include_image: bool
+    ) -> Any:
+        """构造回给大模型的截图结果：支持直返 ``CallToolResult(ImageContent + TextContent)``。"""
+        if not include_image:
+            return message
+        try:
+            from mcp.types import CallToolResult, ImageContent, TextContent
+        except Exception:  # noqa: BLE001
+            return message
+
+        shot_path = Path(str(getattr(payload, "path", "") or ""))
+        if not shot_path.is_file():
+            return message
+        try:
+            raw_bytes = await asyncio.to_thread(shot_path.read_bytes)
+        except OSError:
+            return message
+        # 避免超大长图把单次请求体积打爆（8 MiB 安全上限，超限时仍保留清晰路径与文字）。
+        if not raw_bytes or len(raw_bytes) > 8 * 1024 * 1024:
+            return (
+                f"{message}\n"
+                "（截图文件超过 8 MiB，未内联多模态图像块；可改用视口截图或元素 ref 截图直接看图。）"
+            )
+        mime = self._detect_image_mime(raw_bytes)
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        return CallToolResult(
+            content=[
+                TextContent(type="text", text=message),
+                ImageContent(type="image", data=b64, mimeType=mime),
+            ]
+        )
+
     @filter.llm_tool("bsk_inspect")
     async def bsk_inspect(self, event: AstrMessageEvent, **kwargs):
-        """读取与抽取页面内容，或截屏并可选直接发图给用户。
+        """读取与抽取页面内容，或截屏直返视觉模型看图与可选直接发图给用户。
 
         action 取 observe / snapshot / html / screenshot / console / network / read / extract / view。
         读页面优先 observe；无 JS 读字段/表格用 read / extract；离线检索已保存观察文件用 view；
-        screenshot 支持 full_page（整页长截图）与 send_to_user=true（直接发图到聊天）。
+        screenshot 支持 full_page（整页长截图）、return_image_to_llm（直返视觉模型看图）与 send_to_user=true（直发图到聊天）。
         要抓包、看接口返回、控制请求流量，请改用 bsk_debug。
         """
         peek = tools_mod.normalize_args(kwargs)
@@ -2442,19 +2570,29 @@ class BskBrowserPlugin(Star):
         if payload.warning:
             message = f"{message}\n注意：{payload.warning}"
 
+        if "return_image_to_llm" in args:
+            want_llm_image = bool(args["return_image_to_llm"])
+        else:
+            want_llm_image = self._provider_supports_vision(event)
+
         if args.get("send_to_user"):
             try:
                 yield event.image_result(payload.path)
             except Exception as exc:  # noqa: BLE001
                 astrbot_logger.warning("[bsk_browser] bsk_inspect 发送截图失败：%r", exc)
                 message = f"{message}\n（图片发送失败了，截图文件在：{payload.path}）"
-            yield message
+            yield await self._build_screenshot_llm_result(
+                payload, message, include_image=want_llm_image
+            )
             return
 
-        yield (
+        text_msg = (
             f"{message}\n"
             f"（截图文件在 {payload.path}；本次未发送图片到聊天，"
             '如需直接发图给用户请传 send_to_user=true。）'
+        )
+        yield await self._build_screenshot_llm_result(
+            payload, text_msg, include_image=want_llm_image
         )
 
     @filter.llm_tool("bsk_plan")
@@ -2513,7 +2651,7 @@ class BskBrowserPlugin(Star):
 
         action 取 click / hover / wheel / scroll-to / focus / blur / fill /
         select / press / drag / upload / download。
-        支持 no_popup_tracking、trusted（Firefox 增强）与 expect 前置断言。
+        支持 sync_after=true / until_visible 一次操作合并同步，以及 no_popup_tracking、trusted 与 expect 前置断言。
         """
         return await self._dispatch("bsk_interact", event, kwargs)
 
@@ -2556,7 +2694,7 @@ class BskBrowserPlugin(Star):
     async def bsk_recipe(self, event: AstrMessageEvent, **kwargs):
         """管理并回放已审核的浏览器自动化工作流配方（需开启 enable_recipe）。
 
-        action 取 list / show / draft / run / rm。
+        action 取 list / show / draft / save / run / rm。
         """
         return await self._dispatch("bsk_recipe", event, kwargs)
 

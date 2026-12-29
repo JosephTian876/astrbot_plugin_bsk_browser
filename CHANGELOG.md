@@ -4,6 +4,28 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.7.0] - 2026-12-29
+
+对标并超越腾讯 `BrowserSkill` 官方 `bsk mcp` 与 `dsh-plugin` Harness 升级版：解除 VOM v2 二次截断改为原生透传、交互合并同步直省整轮往返、截图同时直返视觉模型看图与 QQ 发图、联动陪伴小屋 CEP v2 角色控制徽章、单次 `open` 链路降 60%–80% 子进程开销、补齐 `recipe.save` 与 `context_valid`/`observation_valid` 状态处理，以及 Windows `os error 5` 守护自愈。全仓 100% 保持商店 Tier 3 合规红线（`0 logging / 0 print / 0 __del__`、ZIP `< 16 MiB`）。
+
+### 新增与核心升级
+
+- **原生 VOM v2 / `@vom-diff 1` 透传（解除 `#7` 3000 字 / 40 元素二次截断，`bsk/pages.py`、`bsk/config.py`、`bsk/service.py`）**：
+  - 新增 `vom_render_mode`（默认 `native`，保留 `legacy_summary` 兼容），`render_native_vom()` 原样保留树状缩进、`[state ...]`、`[field:]`/`[ctx:]`、全部 `@eN` 元素（不再硬截 40 个）与尾部 `bsk` 恢复提示；
+  - `max_page_chars` 默认抬升至 `8000`（上限 `50000`），并支持设为 `0`（完全信任 `bsk 0.7.1+` 原生 4–6 KiB 紧凑预算，不做二次截断）。
+- **`bsk_interact` 一次操作合并同步（`sync_after` / `until_visible`，`bsk/tools.py`、`bsk/service.py`、`main.py`）**：
+  - 对标官方 `bsk mcp`，为 `click / hover / wheel / scroll-to / fill / select / press / drag` 接入 `sync_after`、`until_visible`、`wait_timeout_ms`、`policy`、`max_tokens`、`compact`、`save_full`，内部直连 `bsk step` 一步完成动作 + 等待就绪 + 增量同步，直省 1 整轮工具往返。
+- **截图双通道直返（视觉模型看图 + QQ 直发图，`main.py`、`bsk/tools.py`）**：
+  - `bsk_inspect(action="screenshot")` 新增 `return_image_to_llm`（默认自动探测当前模型 Provider 是否支持 `image` 模态），通过 AstrBot 原生 `mcp.types.CallToolResult([TextContent, ImageContent])` 让视觉模型直接看懂网页截图，同时支持与 `send_to_user=true` 组合一次完成「模型看图 + QQ 发图」。
+- **CEP v2 角色控制徽章联动（`cep_bridge.py`、`bsk/config.py`、`bsk/service.py`、`main.py`）**：
+  - 新增 `controller_name` / `controller_color` / `controller_project` 配置与 `bsk_session(start/open)` 的 `agent_name` / `project` / `controller_color` / `focus` 参数；留空时自动通过纯鸭子类型 CEP v2 读取当前陪伴角色公开昵称与主题色透传给 `bsk session start`，并在显式传入 `focus=true` 时允许弹出前台。
+- **单次 `open` 链路子进程优化（降 60%–80% 开销，`bsk/session.py`、`bsk/service_v040.py`）**：
+  - 新增 `SessionManager.open_with_session()`：已有会话直跑单条 `bsk open --session`，冷启动直跑单条 `bsk open <url> --compact --json` 一步建会 + 导航 + 稳定观察 + 落盘 journal + 缓存协作凭证（自动兼容旧版 CLI 与回退路径）。
+- **`recipe.save`、`context_valid`/`observation_valid` 与 Windows `os error 5` 守护自愈（`bsk/sandbox.py`、`bsk/service_v040.py`、`bsk/session.py`、`bsk/daemon.py`、`bsk/runner.py`、`bsk/errors.py`）**：
+  - `bsk_recipe` 补齐 `action="save"`（支持直接传 `recipe` 文档对象或插件 `recipes/` 安全沙箱内文件名，完成 `draft -> save -> run` 闭环）；
+  - `bsk/session.py` 完整解析上游 PR `#944` 的 `context_valid` 与 `observation_valid`，避免派发前拒绝后误清仍有效的观察凭证；更新 `agent_window_scope`、`selector_not_found`、`extract_target_ambiguous` 等可操作中文提示；
+  - `DaemonSupervisor` 按 `bsk` 版本自适应 `--daemon-idle`（`>=0.7.1` 用 `never`，旧版用 `24h`）、新增推荐版本健康告警（`0.7.1`），并接入 `BskRunner` Windows `os error 5` / Job Object breakaway 自动前台守护自愈重试（并发安全、卸载自动清理）。
+
 ## [0.6.0] - 2026-12-26
 
 合并发布版（跳过已驳回的 `0.5.1`）：100% 通过 `cloud.astrbot.app` 插件市场合规检查并引入全仓永久 AST 合规门禁，彻底修复 5 项 P0 与 4 项 P1 运行时缺陷，对齐腾讯 `BrowserSkill / bsk 0.7.1 / main` 高价值过滤与上下文复用能力，并将默认静态工具面精简至 **9 个核心静态工具**（100% 启动期静态确定性注册，零轮中变异，显著降低工具前缀 Token 占用）。

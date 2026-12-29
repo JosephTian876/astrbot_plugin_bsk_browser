@@ -38,6 +38,9 @@ __all__ = [
     "DEFAULT_BROWSER_INSTANCE_ID",
     "DEFAULT_BSK_PATH",
     "DEFAULT_COMMAND_TIMEOUT_SEC",
+    "DEFAULT_CONTROLLER_COLOR",
+    "DEFAULT_CONTROLLER_NAME",
+    "DEFAULT_CONTROLLER_PROJECT",
     "DEFAULT_ENABLED",
     "DEFAULT_ENABLE_DOWNLOAD",
     "DEFAULT_ENABLE_EVALUATE",
@@ -59,6 +62,7 @@ __all__ = [
     "DEFAULT_MAX_SESSIONS",
     "DEFAULT_SCREENSHOT_DIR",
     "DEFAULT_SESSION_SCOPE",
+    "DEFAULT_VOM_RENDER_MODE",
     "FRAMEWORK_TIMEOUT_FLOOR_SEC",
     "FRAMEWORK_TIMEOUT_SAFETY_MARGIN_SEC",
     "FRAMEWORK_TOOL_TIMEOUT_PATH",
@@ -75,6 +79,7 @@ __all__ = [
     "MAX_SESSIONS_WARN_AT",
     "SESSION_SCOPES",
     "Settings",
+    "VOM_RENDER_MODES",
     "as_timeout_seconds",
     "parse_settings",
     "read_framework_tool_timeout",
@@ -205,8 +210,20 @@ journal 记录"本插件创建了哪些浏览器会话"。AstrBot 被强杀时 `
 关心它，而真正需要排查的人可以填一个固定路径，方便直接打开看。
 """
 
-DEFAULT_MAX_PAGE_CHARS = 3000
-"""回给模型的页面文本上限（字符数），防止把整棵 VOM 树塞进上下文。"""
+DEFAULT_MAX_PAGE_CHARS = 8000
+"""回给模型的页面文本上限（字符数）；设为 0 表示不二次截断，直接信任 bsk 原生 4–6 KiB 紧凑预算。"""
+
+DEFAULT_VOM_RENDER_MODE = "native"
+"""页面 VOM 渲染模式：``native`` 原生透传 VOM v2 / ``@vom-diff 1`` 缩进树；``legacy_summary`` 使用旧版中文摘要。"""
+
+DEFAULT_CONTROLLER_NAME = ""
+"""浏览器控制条显示的代理名称（1..80 字符）。留空时若对接陪伴小屋 CEP v2 自动读取当前角色公开昵称。"""
+
+DEFAULT_CONTROLLER_COLOR = ""
+"""浏览器控制条徽章颜色（``#RRGGBB``）。留空时优先读取 CEP 角色主题色或交给 bsk 自动分配稳定色。"""
+
+DEFAULT_CONTROLLER_PROJECT = ""
+"""浏览器控制条显示的项目标签（1..120 字符，需配合代理名称生效）。"""
 
 DEFAULT_ENABLE_EVALUATE = False
 """是否允许在页面里执行任意 JavaScript（``bsk evaluate``）。默认关闭。
@@ -532,8 +549,11 @@ MAX_SESSIONS_WARN_AT = 5
 """超过这个数量就提醒用户：会开很多浏览器窗口。"""
 
 MAX_PAGE_CHARS_MIN = 200
-MAX_PAGE_CHARS_MAX = 20000
-"""页面文本上限的夹取区间。下界保证页面至少还有可读内容。"""
+MAX_PAGE_CHARS_MAX = 50000
+"""页面文本上限的正数夹取区间；特别允许 0 表示不二次截断（信任 bsk 原生预算）。"""
+
+VOM_RENDER_MODES: tuple[str, ...] = ("native", "legacy_summary")
+"""``vom_render_mode`` 的全部合法取值。"""
 
 SESSION_SCOPES: tuple[str, ...] = ("umo", "user")
 """``session_scope`` 的全部合法取值。"""
@@ -713,6 +733,45 @@ def _parse_session_scope(value: Any) -> str:
     return DEFAULT_SESSION_SCOPE
 
 
+def _parse_vom_render_mode(value: Any) -> str:
+    """解析 VOM 渲染模式，仅接受 ``native`` / ``legacy_summary``，其余回退默认值。"""
+    if isinstance(value, str):
+        token = value.strip().lower()
+        if token in VOM_RENDER_MODES:
+            return token
+    return DEFAULT_VOM_RENDER_MODE
+
+
+def _parse_max_page_chars(value: Any) -> int:
+    """解析页面返回字符上限：0 表示信任 bsk 原生预算不截断，正数夹取到 ``[200, 50000]``。"""
+    parsed = _as_int(value, DEFAULT_MAX_PAGE_CHARS)
+    if parsed == 0:
+        return 0
+    if parsed < 0:
+        return MAX_PAGE_CHARS_MIN
+    return int(_clamp(parsed, MAX_PAGE_CHARS_MIN, MAX_PAGE_CHARS_MAX))
+
+
+def _parse_hex_color(value: Any) -> str:
+    """解析 ``#RRGGBB`` 十六进制颜色值，非法或空值返回空串。"""
+    if not isinstance(value, str):
+        return ""
+    token = value.strip()
+    if len(token) == 7 and token[0] == "#" and all(
+        ch in "0123456789abcdefABCDEF" for ch in token[1:]
+    ):
+        return token.lower()
+    return ""
+
+
+def _parse_bounded_label(value: Any, *, max_len: int) -> str:
+    """解析单行展示标签（控制者名称/项目名），清理换行并限长。"""
+    if not isinstance(value, str):
+        return ""
+    cleaned = " ".join(value.split()).strip()
+    return cleaned[:max_len] if cleaned else ""
+
+
 # --------------------------------------------------------------------------
 # 强类型配置
 # --------------------------------------------------------------------------
@@ -806,7 +865,7 @@ class Settings:
     """
 
     max_page_chars: int
-    """回给模型的页面文本上限（字符数）。"""
+    """回给模型的页面文本上限（字符数；0 表示不二次截断，信任 bsk 原生预算）。"""
 
     enable_evaluate: bool
     """是否允许执行任意 JavaScript（``bsk evaluate``）。默认 False。
@@ -873,6 +932,18 @@ class Settings:
 
     enable_recipe: bool
     """是否启用工作流配方回放工具 ``bsk_recipe``（静态注册，默认 ``False``）。"""
+
+    vom_render_mode: str = DEFAULT_VOM_RENDER_MODE
+    """VOM 渲染模式：``native``（原生透传 VOM v2 / ``@vom-diff 1``）或 ``legacy_summary``。"""
+
+    controller_name: str = DEFAULT_CONTROLLER_NAME
+    """浏览器控制条显示的代理名称（留空时自动尝试读取 CEP 角色公开昵称）。"""
+
+    controller_color: str = DEFAULT_CONTROLLER_COLOR
+    """浏览器控制条徽章颜色（``#RRGGBB``，留空时优先读取 CEP 角色主题色）。"""
+
+    controller_project: str = DEFAULT_CONTROLLER_PROJECT
+    """浏览器控制条显示的项目标签（需配合代理名称生效）。"""
 
 
 def parse_settings(raw: dict | None, *, data_dir: str = "") -> Settings:
@@ -950,13 +1021,11 @@ def parse_settings(raw: dict | None, *, data_dir: str = "") -> Settings:
         # 路径能不能用、不能用时降级到哪里，全部交给 bsk/paths.py 在使用时判定
         # —— 那时才知道写不写得进去，而且那一步保证不抛异常。
         data_dir=_as_str(data_dir, ""),
-        max_page_chars=int(
-            _clamp(
-                _as_int(raw.get("max_page_chars"), DEFAULT_MAX_PAGE_CHARS),
-                MAX_PAGE_CHARS_MIN,
-                MAX_PAGE_CHARS_MAX,
-            )
-        ),
+        max_page_chars=_parse_max_page_chars(raw.get("max_page_chars")),
+        vom_render_mode=_parse_vom_render_mode(raw.get("vom_render_mode")),
+        controller_name=_parse_bounded_label(raw.get("controller_name"), max_len=80),
+        controller_color=_parse_hex_color(raw.get("controller_color")),
+        controller_project=_parse_bounded_label(raw.get("controller_project"), max_len=120),
         # 默认 False 意味着"用户没填这一项"与"用户明确关掉"是同一个结果 ——
         # 这正是我们要的：新增高危能力不该因为配置缺失而被打开。
         enable_evaluate=_as_bool(raw.get("enable_evaluate"), DEFAULT_ENABLE_EVALUATE),

@@ -33,6 +33,7 @@ __all__ = [
     "DIAGNOSTICS_DIR_NAME",
     "DOWNLOAD_DIR_NAME",
     "OBSERVATION_DIR_NAME",
+    "RECIPE_DIR_NAME",
     "TRACE_DIR_NAME",
     "UPLOAD_DIR_NAME",
     "VIDEO_DIR_NAME",
@@ -40,9 +41,11 @@ __all__ = [
     "prepare_diagnostics_path",
     "prepare_download_path",
     "prepare_observation_path",
+    "prepare_recipe_path",
     "prepare_trace_dir",
     "prepare_video_path",
     "resolve_observation_file",
+    "resolve_recipe_file",
     "resolve_upload_files",
     "verify_download_size",
 ]
@@ -53,6 +56,7 @@ OBSERVATION_DIR_NAME = "observations"
 VIDEO_DIR_NAME = "videos"
 TRACE_DIR_NAME = "traces"
 DIAGNOSTICS_DIR_NAME = "diagnostics"
+RECIPE_DIR_NAME = "recipes"
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._\u4e00-\u9fff-]+")
 _WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
@@ -375,3 +379,59 @@ def prepare_diagnostics_path(
     if not safe_name.lower().endswith(".zip"):
         safe_name = f"{safe_name}.zip"
     return _ensure_contained(diag_root / safe_name, diag_root, what="诊断包")
+
+
+def prepare_recipe_path(
+    name: str = "",
+    *,
+    ext: str = ".json",
+    data_dir: str = "",
+    logger: LoggerLike | None = None,
+) -> Path:
+    """在 ``<data_dir>/recipes/`` 下生成配方暂存文件路径（专供 ``bsk recipe save --file``）。"""
+    base = resolve_data_dir(data_dir, logger)
+    recipe_root = (base / RECIPE_DIR_NAME).resolve()
+    recipe_root.mkdir(parents=True, exist_ok=True)
+    clean_ext = ext if ext.startswith(".") else f".{ext}"
+    if clean_ext.lower() not in (".json", ".yaml", ".yml"):
+        clean_ext = ".json"
+    safe_name = _safe_filename(
+        name or f"recipe-{int(time.time() * 1000)}{clean_ext}",
+        fallback_prefix="recipe",
+        default_ext=clean_ext,
+    )
+    return _ensure_contained(recipe_root / safe_name, recipe_root, what="配方文件")
+
+
+def resolve_recipe_file(
+    file_ref: str,
+    *,
+    data_dir: str = "",
+    logger: LoggerLike | None = None,
+) -> Path:
+    """解析待保存的配方文件，严格限制在 ``<data_dir>/recipes/`` 内防止任意文件读取。"""
+    raw = (file_ref or "").strip()
+    if not raw:
+        raise BskError(
+            "recipe save 缺少配方文件路径",
+            friendly="保存配方时请提供 recipe 文档对象，或提供位于插件 recipes 目录内的 file 文件名。",
+            code="invalid_params",
+        )
+    base = resolve_data_dir(data_dir, logger)
+    recipe_root = (base / RECIPE_DIR_NAME).resolve()
+    recipe_root.mkdir(parents=True, exist_ok=True)
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        candidate = recipe_root / candidate
+    resolved = _ensure_contained(candidate, recipe_root, what="配方文件")
+    if not resolved.is_file():
+        raise BskError(
+            f"找不到配方文件：{resolved}",
+            friendly=(
+                f"找不到配方文件「{resolved.name}」。"
+                "请直接通过 recipe 参数传入已审核的配方 JSON 对象，或先将配方文件放入插件 recipes 目录。"
+            ),
+            code="invalid_params",
+            reason="local_file_error",
+        )
+    return resolved

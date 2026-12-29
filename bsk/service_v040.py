@@ -31,9 +31,11 @@ from .sandbox import (
     prepare_diagnostics_path,
     prepare_download_path,
     prepare_observation_path,
+    prepare_recipe_path,
     prepare_trace_dir,
     prepare_video_path,
     resolve_observation_file,
+    resolve_recipe_file,
     verify_download_size,
 )
 
@@ -270,6 +272,10 @@ class _V040ServiceMixin:
         incognito: bool = False,
         width: int | None = None,
         height: int | None = None,
+        focus: bool = False,
+        agent_name: str = "",
+        project: str = "",
+        controller_color: str = "",
         wait_until: str = "load",
         wait_for: str = "",
         wait_not: str = "",
@@ -281,47 +287,98 @@ class _V040ServiceMixin:
         line_count: int | None = None,
         save_full: str = "",
     ) -> dict[str, Any]:
-        """一键复用或新建会话、打开网址并返回稳定后的页面状态（``bsk open``）。"""
+        """一键复用或新建会话、打开网址并返回稳定后的页面状态（单次子进程优化版 ``bsk open``）。
+
+        性能设计（v0.7.0，降低 60%–80% 子进程开销）：
+        - 已有存活会话时直接单条 ``bsk open --session <sid>``；
+        - 冷启动且未要求仅 ``session start`` 支持的自定义徽章参数时，优先走
+          ``sessions.open_with_session`` 单条 ``bsk open <url> --compact --json``
+          一步完成建会 + 导航 + 稳定观察 + 协作凭证缓存；
+        - 若指定了控制者身份徽章（``agent_name`` / ``controller_name``）或旧版 bsk
+          未从 ``open`` 返回 ``session_id``，自动平滑回退到 ``acquire() + open --session``。
+        """
         target_key = self._resolve_existing_key(key) if key else ""
         if not target_key:
             target_key = self._start_key("")
 
-        start_args: list[str] = []
-        if width is not None and height is not None:
-            start_args += ["--width", str(int(width)), "--height", str(int(height))]
-        if browser:
-            start_args += ["--browser", browser]
-        if incognito:
-            start_args.append("--incognito")
-
-        session = await self.sessions.acquire(target_key, start_args=start_args)
-        self._owned()[target_key] = session.session_id
-        self._current_key_slot()[0] = target_key
-
-        args: list[str] = ["open", url]
-        args.append("--compact" if compact else "--full")
+        open_flags: list[str] = ["--compact" if compact else "--full"]
         if wait_until and wait_until != "load":
-            args += ["--wait-until", str(wait_until)]
+            open_flags += ["--wait-until", str(wait_until)]
         if wait_for:
-            args += ["--wait-for", str(wait_for)]
+            open_flags += ["--wait-for", str(wait_for)]
         if wait_not:
-            args += ["--wait-not", str(wait_not)]
+            open_flags += ["--wait-not", str(wait_not)]
         if timeout_ms is not None:
-            args += ["--timeout-ms", str(int(timeout_ms))]
+            open_flags += ["--timeout-ms", str(int(timeout_ms))]
         if max_tokens is not None:
-            args += ["--max-tokens", str(int(max_tokens))]
+            open_flags += ["--max-tokens", str(int(max_tokens))]
 
         open_timeout = self._timeout(45.0)
         if timeout_ms is not None:
             open_timeout = max(open_timeout, self._wait_timeout(int(timeout_ms)))
 
-        result = await self.sessions.execute(
-            target_key,
-            lambda sid: [*args, "--session", sid, "--json"],
-            timeout=open_timeout,
-            allow_uncertain=False,
+        badge_args_fn = getattr(self, "_build_controller_start_args", None)
+        badge_args = (
+            badge_args_fn(
+                agent_name=agent_name,
+                project=project,
+                controller_color=controller_color,
+            )
+            if callable(badge_args_fn)
+            else []
         )
-        data = result.data if isinstance(result.data, dict) else {}
+        has_live = callable(getattr(self.sessions, "has_live_session", None)) and bool(
+            self.sessions.has_live_session(target_key)
+        )
+        open_with_session_fn = getattr(self.sessions, "open_with_session", None)
+
+        session = None
+        data: dict[str, Any] = {}
+
+        # 快速单子进程路径：已有会话，或冷启动且无需 session start 专属徽章参数。
+        if callable(open_with_session_fn) and (has_live or not badge_args):
+            fast_flags = list(open_flags)
+            if not has_live:
+                if width is not None and height is not None:
+                    fast_flags += ["--width", str(int(width)), "--height", str(int(height))]
+                if incognito:
+                    fast_flags.append("--incognito")
+            session, fast_result = await open_with_session_fn(
+                target_key,
+                url,
+                open_args=fast_flags,
+                browser=browser,
+                focus=focus,
+                timeout=open_timeout,
+            )
+            if session is not None:
+                data = fast_result.data if isinstance(fast_result.data, dict) else {}
+                self._owned()[target_key] = session.session_id
+                self._current_key_slot()[0] = target_key
+
+        if session is None:
+            start_args: list[str] = []
+            if focus:
+                start_args.append("--focus")
+            if width is not None and height is not None:
+                start_args += ["--width", str(int(width)), "--height", str(int(height))]
+            if browser:
+                start_args += ["--browser", browser]
+            if incognito:
+                start_args.append("--incognito")
+            start_args += badge_args
+
+            session = await self.sessions.acquire(target_key, start_args=start_args)
+            self._owned()[target_key] = session.session_id
+            self._current_key_slot()[0] = target_key
+
+            result = await self.sessions.execute(
+                target_key,
+                lambda sid: ["open", url, *open_flags, "--session", sid, "--json"],
+                timeout=open_timeout,
+                allow_uncertain=False,
+            )
+            data = result.data if isinstance(result.data, dict) else {}
 
         # 若同时请求了 sync 专属的 --find / --start-line / --save-full，无缝接一次 sync。
         if find or start_line is not None or save_full:
@@ -1345,13 +1402,15 @@ class _V040ServiceMixin:
         site: str = "",
         params: dict[str, Any] | None = None,
         description: str = "",
+        recipe_doc: dict[str, Any] | str | None = None,
+        file_ref: str = "",
         use_session: bool = False,
         keep_session: bool = False,
         checked_run_id: str = "",
         browser: str = "",
         tab_id: int | None = None,
     ) -> dict[str, Any]:
-        """已审核工作流配方管理与回放（``bsk recipe``，受 ``enable_recipe`` 门控）。"""
+        """已审核工作流配方管理与回放（``bsk recipe``，含 ``save`` 闭环，受 ``enable_recipe`` 门控）。"""
         if not getattr(self.settings, "enable_recipe", False):
             raise BskError(
                 "enable_recipe 未开启",
@@ -1399,6 +1458,62 @@ class _V040ServiceMixin:
             )
             return {"action": recipe_action, "name": name, "session": self._session_field(session_key), "data": res.data}
 
+        if recipe_action == "save":
+            data_dir = getattr(self.settings, "data_dir", "") or ""
+            staged_path: Path | None = None
+            if recipe_doc is not None:
+                parsed_doc: Any = recipe_doc
+                if isinstance(parsed_doc, str):
+                    try:
+                        parsed_doc = json.loads(parsed_doc)
+                    except ValueError as exc:
+                        raise BskError(
+                            f"recipe save 文档不是合法 JSON：{exc}",
+                            friendly=f"recipe 参数不是合法 JSON 对象：{exc}",
+                            code="invalid_params",
+                        ) from exc
+                if not isinstance(parsed_doc, dict) or not parsed_doc:
+                    raise BskError(
+                        "recipe save 文档必须是非空对象",
+                        friendly="保存配方时 recipe 必须是非空 JSON 对象。",
+                        code="invalid_params",
+                    )
+                hint_name = (
+                    name.strip()
+                    or str(parsed_doc.get("name") or "").strip()
+                    or f"recipe-{int(time.time() * 1000)}"
+                )
+                staged_path = prepare_recipe_path(
+                    f"{hint_name}.json",
+                    ext=".json",
+                    data_dir=data_dir,
+                    logger=self._logger,
+                )
+                payload_text = json.dumps(parsed_doc, ensure_ascii=False, indent=2)
+                await asyncio.to_thread(staged_path.write_text, payload_text, encoding="utf-8")
+                target_file = staged_path
+            elif file_ref:
+                target_file = resolve_recipe_file(
+                    file_ref, data_dir=data_dir, logger=self._logger
+                )
+            else:
+                raise BskError(
+                    "recipe save 缺少 recipe 或 file",
+                    friendly="保存配方必须提供 recipe 文档对象或位于插件 recipes 目录内的 file 文件名。",
+                    code="invalid_params",
+                )
+
+            res = await self.runner.run_or_raise(
+                ["recipe", "save", "--file", str(target_file), "--json"],
+                timeout=self._timeout(30.0),
+            )
+            return {
+                "action": recipe_action,
+                "name": name or target_file.stem,
+                "file": str(target_file),
+                "data": res.data,
+            }
+
         if recipe_action == "run":
             if not name:
                 raise BskError(
@@ -1432,6 +1547,6 @@ class _V040ServiceMixin:
 
         raise BskError(
             f"不支持的 recipe 动作：{recipe_action}",
-            friendly="bsk_recipe 仅支持 list / show / draft / run / rm。",
+            friendly="bsk_recipe 仅支持 list / show / draft / save / run / rm。",
             code="invalid_params",
         )

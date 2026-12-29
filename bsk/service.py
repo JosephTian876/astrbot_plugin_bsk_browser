@@ -50,7 +50,7 @@ from .models import (
     PageObservation,
     Screenshot,
 )
-from .pages import parse_observation, summarize
+from .pages import is_vom_diff, is_vom_v2, parse_observation, render_native_vom, summarize
 from .paths import default_journal_path, default_shot_dir
 from .runner import BskRunner
 from .sandbox import (
@@ -243,6 +243,8 @@ class BskService(_V040ServiceMixin):
             session_idle_sec=bsk_session_idle,
             logger=self._logger,
         )
+        if runner is None and getattr(self.runner, "on_daemon_breakaway", None) is None:
+            self.runner.on_daemon_breakaway = self.daemon.recover_from_breakaway
         self._cached_cli_version: str | None = None
         # journal 是"尽力而为"的辅助机制：解析默认位置时会试着建一次数据目录
         # （判定"能不能用"的唯一可靠办法），但失败就降级到临时目录，
@@ -790,12 +792,22 @@ class BskService(_V040ServiceMixin):
         return observation
 
     def render_page(self, observation: PageObservation) -> str:
-        """把页面观察渲染成给模型看的文本，并做长度限制。"""
+        """把页面观察渲染成给模型看的文本（bsk 0.7.x VOM v2 / ``@vom-diff 1`` 默认原生透传）。"""
+        render_mode = str(
+            getattr(self.settings, "vom_render_mode", "native") or "native"
+        ).strip().lower()
+        max_chars = int(getattr(self.settings, "max_page_chars", 8000))
+        text = observation.text if isinstance(observation.text, str) else ""
+        if render_mode == "native" and (
+            is_vom_v2(text) or is_vom_diff(text) or getattr(observation, "is_diff", False)
+        ):
+            return render_native_vom(text, observation.title, max_chars=max_chars)
+        summary_limit = max_chars if max_chars > 0 else 50000
         return summarize(
-            observation.text,
+            text,
             observation.title,
             observation.refs,
-            max_chars=self.settings.max_page_chars,
+            max_chars=summary_limit,
         )
 
     # ------------------------------------------------------------------
@@ -1730,6 +1742,39 @@ class BskService(_V040ServiceMixin):
         clean = raw.strip().lower()
         return clean if clean in EMULATE_DEVICES else None
 
+    def _build_controller_start_args(
+        self,
+        *,
+        agent_name: str = "",
+        project: str = "",
+        controller_color: str = "",
+    ) -> list[str]:
+        """构建 ``bsk session start`` 的控制者身份徽章参数（上游要求 project/color 仅在 agent_name 非空时发送）。"""
+        eff_name = (
+            (agent_name or "").strip()
+            or str(getattr(self.settings, "controller_name", "") or "").strip()
+        )
+        if not eff_name:
+            return []
+        args = ["--agent-name", eff_name[:80]]
+        eff_project = (
+            (project or "").strip()
+            or str(getattr(self.settings, "controller_project", "") or "").strip()
+        )
+        if eff_project:
+            args += ["--project", eff_project[:120]]
+        eff_color = (
+            (controller_color or "").strip()
+            or str(getattr(self.settings, "controller_color", "") or "").strip()
+        )
+        if (
+            len(eff_color) == 7
+            and eff_color[0] == "#"
+            and all(ch in "0123456789abcdefABCDEF" for ch in eff_color[1:])
+        ):
+            args += ["--controller-color", eff_color.lower()]
+        return args
+
     async def start_session(
         self,
         *,
@@ -1737,56 +1782,30 @@ class BskService(_V040ServiceMixin):
         width: int | None = None,
         height: int | None = None,
         no_focus: bool = False,
+        focus: bool = False,
         browser: str = "",
         device: str = "",
+        agent_name: str = "",
+        project: str = "",
+        controller_color: str = "",
         key: str = "",
     ) -> dict:
-        """启动一个新的浏览器会话并使其成为 current。
-
-        key 是调用方给的会话键（main.py 的 _key 算出来的），用于在 SessionManager
-        里登记。返回 {"session_id":..., "browser_instance_id":..., "url":..., "device":...}
-        失败抛 BskError。
-
-        命令形式（CLI 报告 §5 ``session start``）：:
-
-            bsk session start --no-focus --json [--browser <ID>] [--width N --height N]
-
-        Note:
-            ``--no-focus`` 是本插件从第一天起的硬要求（不能抢用户焦点）：
-            实测会抢焦点的那条路径会让用户正在输入的东西失焦。
-            CLI 报告 §5 把它列为不带值的开关，所以这里默认就发；
-            模型即使显式传 ``no_focus=False`` 也不会取消它（见下）。
-
-        Note:
-            ``--width``/``--height`` 必须**同时**给出（CLI 报告 §5 原文：
-            "必须与 ``--height`` 同时给出才生效"）。只给一个时：
-            两个都不发（而不是发一个）—— 发一个只会被 bsk 忽略，
-            却会让模型以为尺寸已经生效。
-
-        Note:
-            ``--width``/``--height``/``--browser`` 走
-            ``SessionManager.acquire(key, start_args=[...])`` 这个正规接缝
-            透传到 ``session start`` 的 argv 上，其余环节一律照常
-            （``acquire`` 的并发去重与占位 → ``_evict_for_capacity`` 的 LRU
-            淘汰 → ``_start_into`` 的 journal 落盘与 ``closed`` 竞态处理 →
-            ``_start`` 里"配置 → 探测 → bsk 默认"的浏览器选择链路）。
-
-            因为它是**按调用栈传递**的参数，不同 key 并发建会话时互不干扰；
-            而且已有会话时 ``start_args`` 被完全忽略，会话失效后的自动重建
-            也不带它 —— 尺寸只在"这一次真的新建会话"时有意义。
-        """
-        del no_focus  # 会话永远后台打开，见上面的 Note。
+        """启动一个新的浏览器会话并使其成为 current（支持控制者身份徽章与显式聚焦）。"""
+        del no_focus  # 默认后台打开，仅在显式传 focus=True 时透传 --focus。
         target_key = (key or "").strip()
 
-        # --width/--height 必须同时给（报告 §5）；browser 为空时**刻意不发
-        # --browser**：让 SessionManager 走它自己那条"配置 → 探测 → 默认"的
-        # 链路 —— 那条链路上有硬性守护："探测到多个浏览器却让 bsk 自己挑"
-        # 必须报错，绝不能静默随机选一个。
         extra: list[str] = []
+        if focus:
+            extra.append("--focus")
         if width is not None and height is not None:
             extra += ["--width", str(int(width)), "--height", str(int(height))]
         if browser:
             extra += ["--browser", browser]
+        extra += self._build_controller_start_args(
+            agent_name=agent_name,
+            project=project,
+            controller_color=controller_color,
+        )
 
         session = await self.sessions.acquire(
             self._start_key(target_key), start_args=extra
@@ -1795,8 +1814,6 @@ class BskService(_V040ServiceMixin):
         wanted_device = (device or "").strip()
         applied_device = ""
         if wanted_device:
-            # 设备模拟必须打在标签页上，所以要在会话建好之后再做（CLI 报告 §9：
-            # ``emulate`` 的可用范围是当前活动标签）。
             try:
                 await self.emulate(session.session_id, device=wanted_device)
                 applied_device = wanted_device
@@ -1817,11 +1834,17 @@ class BskService(_V040ServiceMixin):
             self._owned()[target_key] = session.session_id
             self._current_key_slot()[0] = target_key
 
+        eff_agent = (
+            (agent_name or "").strip()
+            or str(getattr(self.settings, "controller_name", "") or "").strip()
+        )
         return {
             "session_id": session.session_id,
             "browser_instance_id": session.browser_instance_id,
             "url": final_url,
             "device": applied_device,
+            "focus": bool(focus),
+            "agent_name": eff_agent,
         }
 
     def _start_key(self, key: str) -> str:
@@ -2697,6 +2720,41 @@ class BskService(_V040ServiceMixin):
         if action == "download":
             return await self._interact_download(session_key, tab_id=tab_id, opts=opts)
 
+        sync_after = bool(opts.pop("sync_after", False))
+        until_visible = str(opts.pop("until_visible", "") or "").strip()
+        wait_timeout_ms = opts.pop("wait_timeout_ms", None)
+        policy = str(opts.pop("policy", "") or "").strip()
+        max_tokens = opts.pop("max_tokens", None)
+        compact = opts.pop("compact", True)
+        save_full = str(opts.pop("save_full", "") or "").strip()
+
+        if sync_after or until_visible:
+            step_action = action.replace("_", "-")
+            if step_action in ("focus", "blur"):
+                raise BskError(
+                    f"{action} 不支持 sync_after",
+                    friendly=f"「{action}」不支持 sync_after / until_visible，请分步执行或改用 bsk_session(action=\"sync\")。",
+                    code="invalid_params",
+                )
+            expect = opts.pop("expect", None)
+            step_params = self._build_step_params_from_interact(step_action, opts)
+            step_res = await self.run_step(
+                session_key,
+                step_action=step_action,
+                params=step_params,
+                tab_id=tab_id,
+                until_visible=until_visible,
+                wait_timeout_ms=wait_timeout_ms,
+                max_tokens=max_tokens,
+                compact=bool(compact),
+                save_full=save_full,
+                expect=expect,
+                policy=policy,
+            )
+            step_res["action"] = action
+            step_res["synced"] = True
+            return step_res
+
         argv, readonly = self._build_interact_args(action, opts)
         result = await self.sessions.execute(
             session_key,
@@ -2898,6 +2956,106 @@ class BskService(_V040ServiceMixin):
         """
         del action
         return TIMEOUT_ACTION
+
+    @staticmethod
+    def _target_to_protocol_fields(target: str) -> dict[str, str]:
+        """把 ``@e3`` / ``e3`` / CSS 选择器映射为 ``bsk step --params`` 要求的协议字段。"""
+        token = (target or "").strip()
+        if not token:
+            return {}
+        if _PRESS_REF_RE.match(token):
+            return {"ref": token[1:] if token.startswith("@") else token}
+        return {"selector": token}
+
+    @classmethod
+    def _build_step_params_from_interact(
+        cls, step_action: str, opts: dict[str, Any]
+    ) -> dict[str, Any]:
+        """将 ``bsk_interact`` 校验后的选项转换为 ``bsk step --action <action> --params <json>`` 协议对象。"""
+        params: dict[str, Any] = {}
+        target = str(opts.get("target") or "").strip()
+
+        if step_action == "drag":
+            source_obj: dict[str, Any] = cls._target_to_protocol_fields(target)
+            if opts.get("from_offset_x") is not None or opts.get("from_offset_y") is not None:
+                source_obj["offset"] = {
+                    "x": int(opts.get("from_offset_x") or 0),
+                    "y": int(opts.get("from_offset_y") or 0),
+                }
+            params["source"] = source_obj
+            to_target = str(opts.get("to") or "").strip()
+            if to_target:
+                target_obj: dict[str, Any] = cls._target_to_protocol_fields(to_target)
+                if opts.get("to_offset_x") is not None or opts.get("to_offset_y") is not None:
+                    target_obj["offset"] = {
+                        "x": int(opts.get("to_offset_x") or 0),
+                        "y": int(opts.get("to_offset_y") or 0),
+                    }
+                params["target"] = target_obj
+            elif opts.get("dx") is not None or opts.get("dy") is not None:
+                params["delta"] = {
+                    "x": int(opts.get("dx") or 0),
+                    "y": int(opts.get("dy") or 0),
+                }
+            for key in ("mode", "button", "modifiers", "hold_ms", "duration_ms", "trusted", "timeout_ms"):
+                val = opts.get(key)
+                if val is not None and val != "" and val is not False:
+                    params[key] = val
+            return params
+
+        if target:
+            params.update(cls._target_to_protocol_fields(target))
+
+        if step_action == "click":
+            for key in (
+                "button",
+                "click_count",
+                "modifiers",
+                "capture_id",
+                "image_x",
+                "image_y",
+                "no_popup_tracking",
+                "trusted",
+                "timeout_ms",
+            ):
+                val = opts.get(key)
+                if val is not None and val != "" and val is not False:
+                    params[key] = val
+        elif step_action == "hover":
+            for key in ("modifiers", "settle_ms", "timeout_ms"):
+                val = opts.get(key)
+                if val is not None and val != "" and val is not False:
+                    params[key] = val
+        elif step_action == "wheel":
+            params["delta_x"] = int(opts.get("delta_x") or 0)
+            params["delta_y"] = int(opts.get("delta_y") or 0)
+            for key in ("modifiers", "timeout_ms"):
+                val = opts.get(key)
+                if val is not None and val != "" and val is not False:
+                    params[key] = val
+        elif step_action == "scroll-to":
+            if opts.get("timeout_ms") is not None:
+                params["timeout_ms"] = opts["timeout_ms"]
+        elif step_action == "fill":
+            params["value"] = str(opts.get("value", ""))
+            if opts.get("no_clear") is True:
+                params["no_clear"] = True
+            if opts.get("timeout_ms") is not None:
+                params["timeout_ms"] = opts["timeout_ms"]
+        elif step_action == "select":
+            vals = opts.get("values")
+            if isinstance(vals, (list, tuple)):
+                params["values"] = [str(v) for v in vals]
+            if opts.get("timeout_ms") is not None:
+                params["timeout_ms"] = opts["timeout_ms"]
+        elif step_action == "press":
+            params["key"] = str(opts.get("key") or "")
+            for key in ("modifiers", "hold_ms", "no_popup_tracking", "trusted", "timeout_ms"):
+                val = opts.get(key)
+                if val is not None and val != "" and val is not False:
+                    params[key] = val
+
+        return params
 
     @staticmethod
     def _build_interact_args(action: str, opts: dict[str, Any]) -> tuple[list[str], bool]:

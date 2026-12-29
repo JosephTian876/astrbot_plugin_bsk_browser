@@ -24,6 +24,7 @@ import asyncio
 import copy
 import dataclasses
 import hashlib
+import inspect
 import json
 import math
 import re
@@ -95,7 +96,7 @@ CAPABILITY_STATUS_SCHEMA = "companion.capability-status.v1"
 
 PANEL_SLOT = "action.capabilities"
 PANEL_TITLE = "我会用浏览器"
-PANEL_SUBTITLE = "BSK 0.7.1 真实浏览器协作 · 会话与安全沙箱管理"
+PANEL_SUBTITLE = "BSK 0.7.1+ 真实浏览器协作 · 原生 VOM v2、视觉看图与安全沙箱"
 PANEL_ICON = "compass"
 PANEL_PRIORITY = 60
 PANEL_CONFIG_ROUTE = "/#/extension/plugins"
@@ -169,12 +170,12 @@ _PANEL_SETTINGS_SCHEMA: tuple[dict[str, Any], ...] = (
         "key": "max_page_chars",
         "label": "页面文字返回上限",
         "type": "int",
-        "min": MAX_PAGE_CHARS_MIN,
+        "min": 0,
         "max": MAX_PAGE_CHARS_MAX,
-        "step": 100,
+        "step": 200,
         "unit": "字",
-        "default": 3000,
-        "help": "单次交给模型的页面文本字符上限（200–20000 字）。",
+        "default": 8000,
+        "help": "单次交给模型的页面文本字符上限（0 表示不二次截断，正数范围 200–50000 字）。",
     },
     {
         "key": "command_timeout_sec",
@@ -270,7 +271,7 @@ def _read_plugin_version() -> str:
             return match.group(1)[:32]
     except OSError:
         pass
-    return "0.6.0"
+    return "0.7.0"
 
 
 def _sanitize_text(text: Any, *, max_len: int = 180) -> str:
@@ -464,11 +465,11 @@ def _validate_safe_changes(changes: Any) -> tuple[dict[str, Any], list[str], str
         if key == "max_page_chars":
             if isinstance(val, bool) or not isinstance(val, int):
                 return {}, [key], "max_page_chars 必须为整数。"
-            if not (MAX_PAGE_CHARS_MIN <= val <= MAX_PAGE_CHARS_MAX):
+            if val != 0 and not (MAX_PAGE_CHARS_MIN <= val <= MAX_PAGE_CHARS_MAX):
                 return (
                     {},
                     [key],
-                    f"max_page_chars 必须在 {MAX_PAGE_CHARS_MIN}–{MAX_PAGE_CHARS_MAX} 之间。",
+                    f"max_page_chars 必须为 0（不二次截断）或在 {MAX_PAGE_CHARS_MIN}–{MAX_PAGE_CHARS_MAX} 之间。",
                 )
             validated[key] = val
             continue
@@ -765,7 +766,7 @@ class BskCepBridge:
             "enabled": bool(getattr(settings, "enabled", True)),
             "max_sessions": int(getattr(settings, "max_sessions", 3)),
             "idle_release_sec": float(getattr(settings, "idle_release_sec", 240.0)),
-            "max_page_chars": int(getattr(settings, "max_page_chars", 3000)),
+            "max_page_chars": int(getattr(settings, "max_page_chars", 8000)),
             "command_timeout_sec": float(getattr(settings, "command_timeout_sec", 60.0)),
             "session_scope": str(getattr(settings, "session_scope", "umo")),
             "enable_download": bool(getattr(settings, "enable_download", True)),
@@ -1389,3 +1390,105 @@ class BskCepBridge:
             if self.release_activity_lease(key, outcome=outcome):
                 ended += 1
         return ended
+
+    # ------------------------------------------------------------------
+    # 可选 CEP v2 角色控制徽章解析（agent_name / controller_color / project）
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _clean_hex_color(raw: Any) -> str:
+        if not isinstance(raw, str):
+            return ""
+        token = raw.strip()
+        if len(token) == 7 and token[0] == "#" and all(
+            ch in "0123456789abcdefABCDEF" for ch in token[1:]
+        ):
+            return token.lower()
+        return ""
+
+    async def resolve_controller_identity(
+        self, *, user_id: str = "", platform_id: str = ""
+    ) -> dict[str, str]:
+        """从已绑定的陪伴小屋 CEP v2 读取当前角色公开昵称与主题色，用于浏览器控制条徽章。
+
+        严格通过纯鸭子类型 ``extension_api`` 读取公开身份字段，不导入陪伴插件内部代码；
+        未安装陪伴插件、未授权或查询失败时静默返回空字典。
+        """
+        api = self._api
+        if api is None or not self._is_plugin_alive():
+            return {}
+
+        uid = str(user_id or "").strip()
+        pid = str(platform_id or "").strip()
+        role_name = ""
+        theme_color = ""
+
+        # 1. 优先尝试 CEP v2 公开身份接口（companion.role-public-identity.v1）
+        pub_fn = getattr(api, "get_role_public_identity", None)
+        if callable(pub_fn) and uid:
+            try:
+                raw_pub = pub_fn(
+                    user_id=uid,
+                    platform_id=pid,
+                    extension_id=PLUGIN_ID,
+                    extension_token=self._ext_token,
+                )
+                if inspect.isawaitable(raw_pub):
+                    raw_pub = await raw_pub
+                if isinstance(raw_pub, dict) and raw_pub.get("ok"):
+                    role_name = _sanitize_text(
+                        raw_pub.get("display_name") or raw_pub.get("persona_name") or "",
+                        max_len=64,
+                    )
+                    for color_key in (
+                        "controller_color",
+                        "theme_color",
+                        "accent_color",
+                        "badge_color",
+                        "color",
+                    ):
+                        theme_color = self._clean_hex_color(raw_pub.get(color_key))
+                        if theme_color:
+                            break
+            except Exception as exc:  # noqa: BLE001
+                self._logger.debug("[bsk_browser] 读取 CEP 角色公开身份失败（已忽略）：%r", exc)
+
+        # 2. 兜底尝试中性陪伴快照接口（仅当上面未拿到昵称或颜色时）
+        if not role_name or not theme_color:
+            snap_fn = getattr(api, "get_companion_snapshot", None)
+            if callable(snap_fn) and uid:
+                try:
+                    raw_snap = snap_fn(user_id=uid)
+                    if inspect.isawaitable(raw_snap):
+                        raw_snap = await raw_snap
+                    if isinstance(raw_snap, dict):
+                        if not role_name:
+                            role_name = _sanitize_text(
+                                raw_snap.get("role_display_name")
+                                or raw_snap.get("display_name")
+                                or raw_snap.get("role_name")
+                                or "",
+                                max_len=64,
+                            )
+                        if not theme_color:
+                            for color_key in (
+                                "controller_color",
+                                "theme_color",
+                                "accent_color",
+                            ):
+                                theme_color = self._clean_hex_color(raw_snap.get(color_key))
+                                if theme_color:
+                                    break
+                except Exception as exc:  # noqa: BLE001
+                    self._logger.debug("[bsk_browser] 读取 CEP 陪伴快照失败（已忽略）：%r", exc)
+
+        if not role_name:
+            return {}
+
+        result: dict[str, str] = {
+            "agent_name": f"{role_name} · AstrBot"[:80],
+            "project": "AstrBot",
+        }
+        if theme_color:
+            result["controller_color"] = theme_color
+        return result

@@ -192,7 +192,7 @@ TOOL_ACTIONS: dict[str, tuple[str, ...]] = {
     ),
     "bsk_video": ("start", "status", "stop", "save", "list", "discard"),
     "bsk_record": ("start", "stop"),
-    "bsk_recipe": ("list", "show", "draft", "run", "rm"),
+    "bsk_recipe": ("list", "show", "draft", "save", "run", "rm"),
 }
 """工具名 → 该工具声明的 action 元组（唯一事实源）。
 
@@ -326,6 +326,14 @@ COMPLETION_CRITERIA_ALIASES: dict[str, str] = {
 
 _REF_RE = re.compile(r"^@?e\d+$")
 """快照元素引用：``@e3`` / ``e3``。"""
+
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+"""控制条徽章十六进制颜色：``#RRGGBB``。"""
+
+_SYNC_AFTER_UNSUPPORTED_INTERACT: frozenset[str] = frozenset(
+    {"focus", "blur", "upload", "download"}
+)
+"""不支持 ``sync_after`` / ``until_visible`` 的 ``bsk_interact`` 动作集合（对齐官方 bsk mcp）。"""
 
 _SNAKE_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
@@ -650,7 +658,23 @@ TOOL_SCHEMAS: dict[str, dict] = {
             "height": _p("number", "start/open：Agent Window 高度（CSS 像素），必须与 width 同时给。"),
             "no_focus": _p(
                 "boolean",
-                "start：是否在后台打开（本插件始终后台打开，保留用于参数对齐）。",
+                "start：是否在后台打开（默认后台不抢焦点；如需前台弹出请显式传 focus=true）。",
+            ),
+            "focus": _p(
+                "boolean",
+                "start/open：设为 true 将新建的 Agent Window 弹到前台；默认 false 保持后台不打扰。",
+            ),
+            "agent_name": _p(
+                "string",
+                "start/open：浏览器控制条上显示的代理名称（1..80 字符）；省略时优先使用插件配置或 CEP 角色昵称。",
+            ),
+            "project": _p(
+                "string",
+                "start/open：显示在代理名称旁的项目标签（1..120 字符，需配合 agent_name 生效）。",
+            ),
+            "controller_color": _p(
+                "string",
+                "start/open：浏览器控制条徽章颜色（#RRGGBB，如 #2563eb；需配合 agent_name 生效）。",
             ),
             "incognito": _p("boolean", "open：是否以无痕/隐私模式新建 Agent Window。"),
             "browser": _p(
@@ -755,7 +779,11 @@ TOOL_SCHEMAS: dict[str, dict] = {
             ),
             "send_to_user": _p(
                 "boolean",
-                "screenshot：设为 true 直接把截图作为图片消息发送给用户（与 full_page 可组合）；默认 false 仅返回文字描述与路径。",
+                "screenshot：设为 true 直接把截图作为图片消息发送给用户（与 full_page、return_image_to_llm 可自由组合）；默认 false。",
+            ),
+            "return_image_to_llm": _p(
+                "boolean",
+                "screenshot：是否把截图图像块直返给视觉模型看图（省略时自动探测当前模型是否支持视觉；true 强制看图，false 仅返回文字描述与路径）。",
             ),
             "scope": _p(
                 "string",
@@ -960,6 +988,35 @@ TOOL_SCHEMAS: dict[str, dict] = {
                 "click/press/drag：在 Firefox 增强模式下派发浏览器级可信输入（Chromium 上自动忽略）。",
             ),
             "expect": _EXPECT_PROP,
+            "sync_after": _p(
+                "boolean",
+                "设为 true 时在交互完成后自动等待并同步最新页面状态（一步走 bsk step，省去一轮 sync/observe；不支持 focus/blur/upload/download）。",
+            ),
+            "until_visible": _p(
+                "string",
+                "交互完成后等待该 CSS 选择器变为可见再同步返回（自动隐含 sync_after=true；不支持 focus/blur/upload/download）。",
+            ),
+            "wait_timeout_ms": _p(
+                "number",
+                "配合 sync_after / until_visible 的就绪等待上限（1..25000 毫秒，默认 5000）。",
+            ),
+            "policy": _p(
+                "string",
+                "配合 sync_after / until_visible 的执行后同步策略（auto/strict/target）。",
+                enum=SYNC_POLICY_VALUES,
+            ),
+            "max_tokens": _p(
+                "number",
+                "配合 sync_after / until_visible 的执行后同步页面 token 预算（>=0，0 表示无上限）。",
+            ),
+            "compact": _p(
+                "boolean",
+                "配合 sync_after / until_visible 时是否使用紧凑输出（默认 true）。",
+            ),
+            "save_full": _p(
+                "string",
+                "配合 sync_after / until_visible 时保存完整观察结果到安全目录的文件名。",
+            ),
         },
     ),
     "bsk_tabs": _schema(
@@ -1065,10 +1122,18 @@ TOOL_SCHEMAS: dict[str, dict] = {
         {
             "session": _SESSION_PROP,
             "tab_id": _TAB_ID_PROP,
-            "name": _p("string", "show/draft/run/rm 必填：配方名称。"),
+            "name": _p("string", "show/draft/run/rm 必填、save 可选：配方名称。"),
             "site": _p("string", "list 可选：按站点 origin 过滤（如 https://erp.example.com）。"),
             "params": _p("object", "run 可选：传给配方的键值对参数对象。"),
             "description": _p("string", "draft 可选：配方用途描述。"),
+            "recipe": _p(
+                "object",
+                "save 可选：已审核的完整配方 JSON 文档对象（与 file 二选一，优先推荐直接传对象）。",
+            ),
+            "file": _p(
+                "string",
+                "save 可选：位于插件安全 recipes 目录内的配方文件名（与 recipe 二选一）。",
+            ),
             "use_session": _p("boolean", "run 可选：是否在当前已有会话的标签页上运行（默认新建临时会话）。"),
             "keep_session": _p("boolean", "run 可选：新建会话运行完成后是否保留窗口不关闭。"),
             "checked_run_id": _p("string", "run 可选：人工核实不确定运行结果后的 run_id，用于解除阻塞。"),
@@ -1096,7 +1161,7 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "在浏览器中浏览网页、读取网页正文、无 JS 抽取字段表格以及网页截图发图（browser read/extract/screenshot）。"
         "action 取 observe / snapshot / html / screenshot / console / network / read / extract / view。"
         "读页面优先 observe，读表用 read / extract（CSV 自动沙箱导出）；console 支持 level，network 支持 failed/url；"
-        "screenshot 支持 full_page 与 send_to_user=true。抓包与规则调试改用 bsk_debug。"
+        "screenshot 支持 full_page、return_image_to_llm（直返视觉模型看图）与 send_to_user=true（直发 QQ 聊天）。抓包与规则调试改用 bsk_debug。"
     ),
     "bsk_plan": (
         "浏览器网页自动化多步原子批处理与单步同步执行（browser batch/workflow，适合打开网页后连续填表、搜索、点击，大幅减少对话轮次）。"
@@ -1128,7 +1193,8 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "bsk_interact": (
         "与当前标签页交互。action 取 click / hover / wheel / scroll-to / focus / blur / fill / "
         "select / press / drag / upload / download。"
-        "支持 no_popup_tracking（跳过弹窗追踪）、trusted（Firefox 增强可信输入）与 expect 前置断言。"
+        "支持 sync_after=true 与 until_visible 一次操作合并等待与同步（直省一轮工具往返），"
+        "以及 no_popup_tracking、trusted（Firefox 增强）与 expect 前置断言。"
         "upload 受严格白名单目录限制且默认关闭；download 自动落盘到插件安全下载目录。"
     ),
     "bsk_tabs": (
@@ -1153,7 +1219,7 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     ),
     "bsk_recipe": (
         "管理并回放已审核的浏览器自动化工作流配方，免去逐轮模型推理（需开启 enable_recipe）。"
-        "action 取 list / show / draft / run / rm。"
+        "action 取 list / show / draft / save / run / rm（完整支持 draft -> save -> run 闭环）。"
     ),
 }
 """工具名 → 给模型看的中文描述，键与 :data:`TOOL_SCHEMAS` 完全一致。"""
@@ -1547,6 +1613,24 @@ def _validate_session(ctx: _Ctx) -> dict:
             )
         width = ctx.as_int("width", positive=True) if width_given else None
         height = ctx.as_int("height", positive=True) if height_given else None
+        agent_name = ctx.as_str("agent_name")
+        project = ctx.as_str("project")
+        controller_color = ctx.as_str("controller_color")
+        _reject_blank(ctx, "agent_name", "请提供 1..80 字符的代理名称或省略 agent_name。")
+        _reject_blank(ctx, "project", "请提供 1..120 字符的项目标签或省略 project。")
+        _reject_blank(ctx, "controller_color", "请提供 #RRGGBB 颜色值或省略 controller_color。")
+        if agent_name and len(agent_name) > 80:
+            ctx.fail(f"{ctx.where()} 的 agent_name 长度不能超过 80 个字符。")
+        if project and len(project) > 120:
+            ctx.fail(f"{ctx.where()} 的 project 长度不能超过 120 个字符。")
+        if controller_color and not _HEX_COLOR_RE.match(controller_color):
+            ctx.fail(
+                f"{ctx.where()} 的 controller_color 必须是 #RRGGBB 格式（例如 #2563eb），收到的是 {controller_color!r}。"
+            )
+        if (project or controller_color) and not agent_name:
+            ctx.fail(
+                f"{ctx.where()} 的 project / controller_color 必须配合 agent_name 一起传入。"
+            )
         ctx.check_known()
         out: dict[str, Any] = {
             "url": url,
@@ -1554,6 +1638,14 @@ def _validate_session(ctx: _Ctx) -> dict:
             "browser": ctx.as_str("browser"),
             "device": ctx.as_enum("device", DEVICE_PRESETS),
         }
+        if ctx.given("focus"):
+            out["focus"] = ctx.as_bool("focus")
+        if agent_name:
+            out["agent_name"] = agent_name
+        if project:
+            out["project"] = project
+        if controller_color:
+            out["controller_color"] = controller_color.lower()
         if width is not None and height is not None:
             out["width"] = width
             out["height"] = height
@@ -1611,12 +1703,38 @@ def _validate_session(ctx: _Ctx) -> dict:
             )
         save_full = ctx.as_str("save_full")
         _reject_blank(ctx, "save_full", "请提供保存文件名或省略 save_full。")
+        agent_name = ctx.as_str("agent_name")
+        project = ctx.as_str("project")
+        controller_color = ctx.as_str("controller_color")
+        _reject_blank(ctx, "agent_name", "请提供 1..80 字符的代理名称或省略 agent_name。")
+        _reject_blank(ctx, "project", "请提供 1..120 字符的项目标签或省略 project。")
+        _reject_blank(ctx, "controller_color", "请提供 #RRGGBB 颜色值或省略 controller_color。")
+        if agent_name and len(agent_name) > 80:
+            ctx.fail(f"{ctx.where()} 的 agent_name 长度不能超过 80 个字符。")
+        if project and len(project) > 120:
+            ctx.fail(f"{ctx.where()} 的 project 长度不能超过 120 个字符。")
+        if controller_color and not _HEX_COLOR_RE.match(controller_color):
+            ctx.fail(
+                f"{ctx.where()} 的 controller_color 必须是 #RRGGBB 格式（例如 #2563eb），收到的是 {controller_color!r}。"
+            )
+        if (project or controller_color) and not agent_name:
+            ctx.fail(
+                f"{ctx.where()} 的 project / controller_color 必须配合 agent_name 一起传入。"
+            )
         ctx.check_known()
         out = {
             "url": url,
             "wait_until": wait_until,
             "compact": compact,
         }
+        if ctx.given("focus"):
+            out["focus"] = ctx.as_bool("focus")
+        if agent_name:
+            out["agent_name"] = agent_name
+        if project:
+            out["project"] = project
+        if controller_color:
+            out["controller_color"] = controller_color.lower()
         if ctx.given("session"):
             _reject_blank(ctx, "session", "要么提供有效 session，要么省略。")
             out["session"] = ctx.as_str("session")
@@ -1923,6 +2041,8 @@ def _validate_inspect(ctx: _Ctx) -> dict:
             out["full_page"] = full_page
         if ctx.given("send_to_user"):
             out["send_to_user"] = send_to_user
+        if ctx.given("return_image_to_llm"):
+            out["return_image_to_llm"] = ctx.as_bool("return_image_to_llm")
         if scope:
             out["scope"] = scope
         return out
@@ -2378,6 +2498,53 @@ def _validate_interact(ctx: _Ctx) -> dict:
     timeout_ms = ctx.as_int("timeout_ms", positive=True)
     expect = _validate_expect(ctx)
 
+    # sync_after / until_visible 一次操作合并同步（对齐官方 bsk mcp）
+    sync_after = ctx.as_bool("sync_after") if ctx.given("sync_after") else False
+    until_visible = ctx.as_str("until_visible")
+    _reject_blank(ctx, "until_visible", "请提供要等待可见的 CSS 选择器，或省略 until_visible。")
+    wait_timeout_ms = ctx.as_int("wait_timeout_ms", minimum=1, maximum=25000)
+    policy = ctx.as_enum("policy", SYNC_POLICY_VALUES) if ctx.given("policy") else ""
+    max_tokens = ctx.as_int("max_tokens", non_negative=True)
+    compact_given = ctx.given("compact")
+    compact = ctx.as_bool("compact") if compact_given else True
+    save_full = ctx.as_str("save_full")
+    _reject_blank(ctx, "save_full", "请提供保存文件名或省略 save_full。")
+
+    stepped = sync_after or bool(until_visible)
+    if stepped and action in _SYNC_AFTER_UNSUPPORTED_INTERACT:
+        ctx.fail(
+            f"{ctx.where()} 不支持 sync_after / until_visible"
+            "（focus / blur / upload / download 不能合并走 bsk step，请先执行该动作再调用 bsk_session(action=\"sync\")）。"
+        )
+    if not stepped and (
+        wait_timeout_ms is not None
+        or bool(policy)
+        or max_tokens is not None
+        or compact_given
+        or bool(save_full)
+    ):
+        ctx.fail(
+            f"{ctx.where()} 的 wait_timeout_ms / policy / max_tokens / compact / save_full "
+            "仅在启用 sync_after=true 或传入 until_visible 时有效。"
+        )
+
+    def _attach_sync_opts(target_out: dict[str, Any]) -> dict[str, Any]:
+        if ctx.given("sync_after"):
+            target_out["sync_after"] = sync_after
+        if until_visible:
+            target_out["until_visible"] = until_visible
+        if wait_timeout_ms is not None:
+            target_out["wait_timeout_ms"] = wait_timeout_ms
+        if policy:
+            target_out["policy"] = policy
+        if max_tokens is not None:
+            target_out["max_tokens"] = max_tokens
+        if compact_given:
+            target_out["compact"] = compact
+        if save_full:
+            target_out["save_full"] = save_full
+        return target_out
+
     if action == "click":
         ctx.require("target")
         target = ctx.as_str("target")
@@ -2420,7 +2587,7 @@ def _validate_interact(ctx: _Ctx) -> dict:
             out["expect"] = expect
         if timeout_ms is not None:
             out["timeout_ms"] = timeout_ms
-        return out
+        return _attach_sync_opts(out)
 
     if action == "hover":
         ctx.require("target")
@@ -2438,7 +2605,7 @@ def _validate_interact(ctx: _Ctx) -> dict:
             out["expect"] = expect
         if timeout_ms is not None:
             out["timeout_ms"] = timeout_ms
-        return out
+        return _attach_sync_opts(out)
 
     if action == "wheel":
         if "target" in ctx.args:
@@ -2469,7 +2636,7 @@ def _validate_interact(ctx: _Ctx) -> dict:
             out["modifiers"] = modifiers
         if timeout_ms is not None:
             out["timeout_ms"] = timeout_ms
-        return out
+        return _attach_sync_opts(out)
 
     # action 已在 validate() 里归一到 TOOL_ACTIONS 的写法（连字符版），
     # 这里必须用 "scroll-to"，写 "scroll_to" 会永远匹配不上并掉到 press 分支。
@@ -2482,7 +2649,7 @@ def _validate_interact(ctx: _Ctx) -> dict:
         out.update({"target": target})
         if timeout_ms is not None:
             out["timeout_ms"] = timeout_ms
-        return out
+        return _attach_sync_opts(out)
 
     if action == "fill":
         ctx.require("target")
@@ -2508,7 +2675,7 @@ def _validate_interact(ctx: _Ctx) -> dict:
             out["expect"] = expect
         if timeout_ms is not None:
             out["timeout_ms"] = timeout_ms
-        return out
+        return _attach_sync_opts(out)
 
     if action == "select":
         ctx.require("target", "values")
@@ -2529,7 +2696,7 @@ def _validate_interact(ctx: _Ctx) -> dict:
             out["expect"] = expect
         if timeout_ms is not None:
             out["timeout_ms"] = timeout_ms
-        return out
+        return _attach_sync_opts(out)
 
     if action == "drag":
         ctx.require("target")
@@ -2583,7 +2750,7 @@ def _validate_interact(ctx: _Ctx) -> dict:
             out["expect"] = expect
         if timeout_ms is not None:
             out["timeout_ms"] = timeout_ms
-        return out
+        return _attach_sync_opts(out)
 
     if action == "upload":
         ctx.require("files")
@@ -2602,7 +2769,7 @@ def _validate_interact(ctx: _Ctx) -> dict:
             out["expect"] = expect
         if timeout_ms is not None:
             out["timeout_ms"] = timeout_ms
-        return out
+        return _attach_sync_opts(out)
 
     if action == "download":
         ctx.require("target")
@@ -2620,7 +2787,7 @@ def _validate_interact(ctx: _Ctx) -> dict:
             out["expect"] = expect
         if timeout_ms is not None:
             out["timeout_ms"] = timeout_ms
-        return out
+        return _attach_sync_opts(out)
 
     # press
     ctx.require("key")
@@ -2653,7 +2820,7 @@ def _validate_interact(ctx: _Ctx) -> dict:
         out["expect"] = expect
     if timeout_ms is not None:
         out["timeout_ms"] = timeout_ms
-    return out
+    return _attach_sync_opts(out)
 
 
 def _validate_tabs(ctx: _Ctx) -> dict:
@@ -3105,6 +3272,32 @@ def _validate_recipe(ctx: _Ctx) -> dict:
     if action == "list":
         if ctx.given("site"):
             out["site"] = ctx.as_str("site")
+        return out
+    if action == "save":
+        has_recipe = ctx.given("recipe")
+        has_file = ctx.given("file")
+        if not has_recipe and not has_file:
+            ctx.fail(
+                f"{ctx.where()} 必须提供 recipe（已审核的配方 JSON 对象）或 file（插件 recipes 目录内的配方文件名）。"
+            )
+        if has_recipe and has_file:
+            ctx.fail(f"{ctx.where()} 的 recipe 与 file 互斥，请二选一。")
+        if has_recipe:
+            raw_doc = ctx.raw("recipe")
+            if isinstance(raw_doc, str):
+                try:
+                    raw_doc = json.loads(raw_doc)
+                except ValueError as exc:
+                    ctx.fail(f"{ctx.where()} 的 recipe 不是合法 JSON：{exc}。")
+            if not isinstance(raw_doc, dict) or not raw_doc:
+                ctx.fail(f"{ctx.where()} 的 recipe 必须是非空 JSON 对象。")
+            out["recipe"] = dict(raw_doc)
+        if has_file:
+            _reject_blank(ctx, "file", "请提供位于插件 recipes 目录内的配方文件名。")
+            out["file"] = ctx.as_str("file")
+        if ctx.given("name"):
+            _reject_blank(ctx, "name", "请提供非空配方名称 name 或省略。")
+            out["name"] = ctx.as_str("name")
         return out
     ctx.require("name")
     _reject_blank(ctx, "name", "请提供配方名称 name。")

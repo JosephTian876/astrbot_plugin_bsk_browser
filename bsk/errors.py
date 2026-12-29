@@ -249,13 +249,16 @@ RPC_REASON_FRIENDLY: dict[str, str] = {
     ),
     "target_disabled": "目标元素当前处于禁用（disabled）状态，暂时无法操作。",
     "target_readonly": "目标输入框当前为只读（readonly）状态，无法写入内容。",
-    "target_focus_lost": "键盘焦点已从目标元素移走，请先聚焦该元素后再按键。",
+    "target_focus_lost": (
+        "键盘焦点已从目标元素移走，按键未落到目标上。"
+        "请先确认无弹窗遮挡，再重新聚焦该元素或改带目标 target 重试。"
+    ),
     "target_moved": (
-        "目标元素在点击前发生了位置移动，本次输入已取消以防点偏。"
-        "请重新确认页面元素后再试。"
+        "目标元素在执行前发生了位置移动，本次输入已取消以防点偏。"
+        "若控制上下文仍有效可直接重定位元素，否则先同步页面后再试。"
     ),
     "target_covered": (
-        "目标元素被页面上的弹窗、浮层或其他元素遮挡，无法直接点击。"
+        "目标元素被页面上的弹窗、浮层或其他元素遮挡，本次操作在派发前已取消。"
         "请先关闭遮挡层或滚动页面后再试。"
     ),
     "virtual_row_recycled": (
@@ -277,7 +280,10 @@ RPC_REASON_FRIENDLY: dict[str, str] = {
         "extract 指定的容器目标已过期（文档或列表已刷新）。"
         '请重新执行 bsk_inspect(action="extract", extract_action="discover") 获取新目标。'
     ),
-    "extract_target_ambiguous": "extract 的容器选择器匹配到了多个表格或列表，请提供更精确的选择器或先 discover。",
+    "extract_target_ambiguous": (
+        "extract 的容器选择器匹配到了多个表格或列表，无法确定目标。"
+        '请先执行 bsk_inspect(action="extract", extract_action="discover") 选定唯一的 target_id，或收紧选择器后重试。'
+    ),
     "extract_target_hidden": "extract 指定的表格或列表当前不可见，请先展开或滚动到该区域后再抽取。",
     "extract_selector_invalid": "extract 的 CSS 选择器语法无效，请修正后重试。",
     "extract_structure_invalid": "目标容器的 DOM 结构不符合表格/列表抽取要求，可改用 read 或 observe 读取。",
@@ -293,7 +299,15 @@ RPC_REASON_FRIENDLY: dict[str, str] = {
     "task_stopping": "当前浏览器任务正在停止中，无法接收新动作。",
     "ui_deadline": "等待浏览器界面响应超时，请稍后重试。",
     "preview_busy": "页面预览/采集正忙，请稍后重试。",
-    "agent_window_scope": "浏览器拒绝了这次操作：该动作只允许在 bsk 自己的窗口里执行。",
+    "agent_window_scope": (
+        "浏览器拒绝了这次操作：该动作只允许在 bsk 自己的窗口里执行（Agent Window 受控标签页）。"
+        '请用 bsk_tabs(action="list", scope="agent") 查看任务窗口标签页，'
+        '或通过 bsk_tabs(action="borrow"/"create") / bsk_session(action="open") 获取受控标签页后再试。'
+    ),
+    "agent_navigation_observation_optional": (
+        "非共享的 Agent Window 标签页执行导航/刷新/关闭或相对拖拽时不再强制要求 observation 凭证，"
+        "可直接凭当前控制上下文执行。"
+    ),
     "element_not_visible": (
         "目标元素当前不在可见视口范围内，无法直接操作。"
         "请先滚动页面让元素进入视野，或重新读取页面确认元素位置后再试。"
@@ -328,7 +342,7 @@ RPC_REASON_FRIENDLY: dict[str, str] = {
     "visual_pixel_budget_exceeded": "视觉截屏像素尺寸超过上限，请缩小目标区域或改用视口截图。",
     "selector_not_found": (
         "页面上找不到匹配的 CSS 选择器。"
-        '请检查选择器是否正确，或先用 bsk_inspect(action="observe") 获取元素的 @eN 编号。'
+        '请检查选择器是否拼写正确、元素是否位于 iframe 内，或先用 bsk_session(action="sync") / bsk_inspect(action="observe") 获取最新 @eN 编号。'
     ),
     # --- 表单填写与下拉选择 ---
     "target_not_fillable": "目标元素不是可输入控件（input/textarea/contenteditable），无法执行 fill。",
@@ -634,7 +648,7 @@ def _timeout_friendly(reason: str, detail: str) -> str:
     return "网页响应太慢，操作超时了。可以稍后重试，或换一个更快的页面。"
 
 
-def _is_windows_job_breakaway_error(detail: str, stderr: str) -> bool:
+def is_windows_job_breakaway_error(detail: str, stderr: str = "") -> bool:
     """判断错误是否来自 Windows Job Object 禁止 detached 子进程逃逸（os error 5）。"""
     combined = f"{detail}\n{stderr}".lower()
     if "job object" in combined or "breakaway" in combined:
@@ -644,6 +658,9 @@ def _is_windows_job_breakaway_error(detail: str, stderr: str) -> bool:
     ):
         return True
     return False
+
+
+_is_windows_job_breakaway_error = is_windows_job_breakaway_error
 
 
 # --- 构造错误的统一入口 ---
@@ -834,17 +851,18 @@ def classify(
         )
 
     # Windows 受限环境 Job Object 禁止 detached 子进程逃逸（os error 5）
-    if _is_windows_job_breakaway_error(detail, stderr):
+    if is_windows_job_breakaway_error(detail, stderr):
         return BskProtocolError(
             detail,
             friendly=(
                 "当前 Windows 运行环境禁止 bsk 自动拉起独立后台守护进程（Job Object breakaway / os error 5）。"
-                "请在插件配置中开启「由插件托管前台浏览器后台服务」（manage_daemon=true）并重载插件，"
+                "插件已支持自动前台守护自愈；若仍持续出现，请在插件配置中开启"
+                "「由插件托管前台浏览器后台服务」（manage_daemon=true）并重载插件，"
                 "或升级 bsk 后使用后台守护安装命令（如 `bsk daemon supervisor install`）后重试。"
             ),
-            code=code,
+            code=code or "windows_job_breakaway",
             exit_code=exit_code,
-            reason=reason,
+            reason=reason or "windows_job_breakaway",
             data=data,
         )
 

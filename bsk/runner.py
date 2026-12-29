@@ -28,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from . import errors
@@ -324,6 +325,7 @@ class BskRunner:
         cancel_grace: float = DEFAULT_CANCEL_GRACE_SEC,
         *,
         session_idle_sec: float | None = None,
+        on_daemon_breakaway: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         self._configured_path = bsk_path
         self.default_timeout = max(1.0, float(default_timeout))
@@ -333,6 +335,7 @@ class BskRunner:
             if session_idle_sec is not None and float(session_idle_sec) > 0
             else None
         )
+        self.on_daemon_breakaway = on_daemon_breakaway
         self._resolved: str | None = None
 
     def resolve(self) -> str:
@@ -485,25 +488,32 @@ class BskRunner:
     ) -> BskResult:
         """同 ``run``，但失败时抛对应的 ``BskError`` 子类。
 
-        这是上层业务代码应该用的入口 —— 它负责把退出码和错误码翻译成
-        带中文提示的异常，省去每处调用都写一遍 if not ok。
-
-        Args:
-            args: 命令参数列表。
-            timeout: 超时秒数。
-            expect_json: 是否期望 JSON 输出。
-
-        Returns:
-            成功的 ``BskResult``。
-
-        Raises:
-            BskError: 其子类，``friendly`` 字段可直接展示给用户/模型。
+        遇到 Windows Job Object breakaway（``os error 5``）且配置了
+        ``on_daemon_breakaway`` 自愈回调时，自动拉起前台托管 daemon 并安全重试一次
+        （此时命令尚未派发到浏览器，零重复副作用）。
         """
         result = await self.run(args, timeout=timeout, expect_json=expect_json)
         if result.ok:
             return result
 
         code, message, hint, reason = _extract_error_fields(result.data)
+        detail = message or result.stderr.strip()
+        if (
+            self.on_daemon_breakaway is not None
+            and (not args or args[0] != "daemon")
+            and errors.is_windows_job_breakaway_error(detail, result.stderr)
+        ):
+            recovered = False
+            try:
+                recovered = bool(await self.on_daemon_breakaway())
+            except Exception:  # noqa: BLE001
+                recovered = False
+            if recovered:
+                result = await self.run(args, timeout=timeout, expect_json=expect_json)
+                if result.ok:
+                    return result
+                code, message, hint, reason = _extract_error_fields(result.data)
+
         effect_state = _extract_effect_state(result.data)
         raise errors.classify(
             exit_code=result.exit_code,
