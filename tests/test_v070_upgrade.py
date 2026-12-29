@@ -473,12 +473,23 @@ class TestFastOpenAndObservationValidAndWindowsSelfHeal(unittest.IsolatedAsyncio
             # 协作凭证已直接从 open 回执缓存
             self.assertTrue(svc.sessions.has_valid_coop_context("k_fast", None))
 
-            # 热复用 open：仍然仅新增 1 条带 --session fast 的 bsk open 子进程
+            # 热复用 open：携带已缓存 --context（不触发额外 cooperate sync），不带 --scope
             await svc.open_url("k_fast", "https://example.com/page2")
-            self.assertEqual(len(fake.calls), 2)
-            self.assertIn("--session", fake.calls[1])
-            self.assertIn("fast", fake.calls[1])
-            self.assertNotIn("--scope", fake.calls[1])
+            open_calls = [c for c in fake.calls if c and c[0] == "open"]
+            sync_calls = [c for c in fake.calls if c[:2] == ["cooperate", "sync"]]
+            self.assertEqual(len(open_calls), 2)
+            self.assertEqual(len(sync_calls), 0)
+            self.assertIn("--session", open_calls[1])
+            self.assertIn("fast", open_calls[1])
+            self.assertIn("--context", open_calls[1])
+            self.assertIn("ctx_from_open", open_calls[1])
+            self.assertNotIn("--scope", open_calls[1])
+
+            # 能力缓存后再次热复用 open：严格仅新增 1 条子进程
+            calls_before = len(fake.calls)
+            await svc.open_url("k_fast", "https://example.com/page3")
+            self.assertEqual(len(fake.calls) - calls_before, 1)
+            self.assertIn("--context", fake.calls[-1])
 
     async def test_pr944_observation_valid_preserved_and_invalidated_accurately(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1311,6 +1322,152 @@ class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(color, "#ab12cd")
             finally:
                 await plugin.terminate()
+
+    async def test_r3_fill_clear_before_hot_open_coop_nested_timeout_policy_and_dead_list(self) -> None:
+        """Wave 3 Round 3: fill clear_before、热复用 open 协作凭证、嵌套 data.session_id、隐式 target 策略与死会话列表清洗。"""
+        # 1. P1-1: fill + no_clear=True 必须生成 clear_before=False（严禁发 no_clear 撞 deny_unknown_fields）
+        fill_params = BskService._build_step_params_from_interact(
+            "fill", {"target": "@e1", "value": "hello", "no_clear": True, "timeout_ms": 5000}
+        )
+        self.assertEqual(fill_params, {"ref": "e1", "value": "hello", "clear_before": False, "timeout_ms": 5000})
+        self.assertNotIn("no_clear", fill_params)
+        # 核对全 8 个 step 动作字段白名单
+        self.assertEqual(
+            BskService._build_step_params_from_interact("click", {"target": "@e2", "click_count": 2}),
+            {"ref": "e2", "click_count": 2},
+        )
+        self.assertEqual(
+            BskService._build_step_params_from_interact("hover", {"target": "@e3", "settle_ms": 200}),
+            {"ref": "e3", "settle_ms": 200},
+        )
+        self.assertEqual(
+            BskService._build_step_params_from_interact("wheel", {"target": "@e4", "delta_y": 120}),
+            {"ref": "e4", "delta_x": 0, "delta_y": 120},
+        )
+        self.assertEqual(
+            BskService._build_step_params_from_interact("scroll-to", {"target": "@e5"}),
+            {"ref": "e5"},
+        )
+        self.assertEqual(
+            BskService._build_step_params_from_interact("select", {"target": "@e6", "values": ["a"]}),
+            {"ref": "e6", "values": ["a"]},
+        )
+        self.assertEqual(
+            BskService._build_step_params_from_interact("press", {"target": "@e7", "key": "Enter"}),
+            {"ref": "e7", "key": "Enter"},
+        )
+        self.assertEqual(
+            BskService._build_step_params_from_interact("drag", {"target": "@e8", "to": "@e9"}),
+            {"source": {"ref": "e8"}, "target": {"ref": "e9"}},
+        )
+
+        # 2. P1-2: classify_command_coop("open") 与热复用 open 必带 --context（严格模式还须 --observation）
+        self.assertEqual(
+            cooperation.classify_command_coop(["open", "https://a.com", "--session", "s1"]),
+            cooperation.COOP_MODE_STRICT_BOOTSTRAP,
+        )
+        self.assertEqual(
+            cooperation.classify_command_coop(
+                ["open", "https://a.com", "--session", "s1"], relaxed_unshared=True
+            ),
+            cooperation.COOP_MODE_TARGETED,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = parse_settings({"browser_instance_id": "b1"}, data_dir=tmp)
+            fake = _RecordingRunner()
+            # 模拟真实 bsk 0.7.1 open --json：省略 control_policy，带 ctx / context_id / observation_id
+            fake.handlers[("open",)] = lambda _c: {
+                "session_id": "s_r3",
+                "browser_instance_id": "b1",
+                "agent_window_id": 101,
+                "tab_id": 7,
+                "final_url": "https://example.com/",
+                "ctx": "ctx_r3",
+                "context_id": "ctx_r3",
+                "observation_id": "obs_r3",
+                "observation": {"text": '@vom 2\nL1 page\n  @e1 button "OK"', "tab_id": 7},
+            }
+            fake.handlers[("click",)] = lambda _c: {"ok": True}
+            svc = BskService(settings, runner=fake)
+
+            # 冷启动 open（省略 control_policy）-> 必须按 target 策略缓存，连续两次 click 不触发额外 sync
+            await svc.open_url("k_r3", "https://example.com/")
+            await svc.interact("k_r3", "click", target="@e1")
+            await svc.interact("k_r3", "click", target="@e1")
+            self.assertEqual(sum(1 for c in fake.calls if c[:2] == ["cooperate", "sync"]), 0)
+
+            # 热复用 open 在非 relaxed_unshared（旧版/共享页）下必带 --context 与 --observation
+            svc.sessions._coop_capability = cooperation.CooperationCapability(
+                supported=True,
+                supports_observation=True,
+                supports_policy=True,
+                supports_relaxed_unshared=False,
+            )
+            await svc.open_url("k_r3", "https://example.com/2")
+            last_open = [c for c in fake.calls if c and c[0] == "open"][-1]
+            self.assertIn("--context", last_open)
+            self.assertIn("--observation", last_open)
+
+            # 3. P1-3: 冷启动导航超时嵌套 data.session_id 必须纳管落盘且绝不误判不支持冷启动
+            fake.handlers[("session", "list")] = lambda _c: {
+                "sessions": [{"session_id": "s_nested_to", "agent_window_id": 505}]
+            }
+            fake.handlers[("open",)] = lambda _c: BskResult(
+                ok=False,
+                exit_code=3,
+                data={
+                    "code": "timeout",
+                    "message": "navigation timed out",
+                    "data": {
+                        "session_id": "s_nested_to",
+                        "tab_id": 19,
+                        "reached": "timeout",
+                        "timeout_ms": 1500,
+                    },
+                },
+            )
+            with self.assertRaises(errors.BskError):
+                await svc.open_url("k_nested", "https://example.com/slow")
+            self.assertIsNot(svc.sessions._cold_open_supported, False)
+            listed = svc.list_sessions()["sessions"]
+            self.assertTrue(
+                any(
+                    item["key"] == "k_nested"
+                    and item["session_id"] == "s_nested_to"
+                    and item["state"] == "active"
+                    for item in listed
+                )
+            )
+            recs = {e.session_id: e for e in svc.journal.load()}
+            self.assertIn("s_nested_to", recs)
+            self.assertEqual(recs["s_nested_to"].agent_window_id, 505)
+
+            # 4. P3: 热会话 BskSessionGone 后冷重建失败，list_sessions 绝不能把死会话标为 active
+            call_seq = {"n": 0}
+
+            def _gone_then_fail(_c: list[str]) -> BskResult:
+                call_seq["n"] += 1
+                if call_seq["n"] == 1:
+                    return BskResult(
+                        ok=False,
+                        exit_code=2,
+                        data={"code": "not_found", "message": "session gone", "reason": "session_not_found"},
+                    )
+                return BskResult(
+                    ok=False,
+                    exit_code=1,
+                    data={"code": "internal_error", "message": "browser crashed"},
+                )
+
+            fake.handlers[("open",)] = _gone_then_fail
+            with self.assertRaises(errors.BskError):
+                await svc.open_url("k_r3", "https://example.com/dead")
+            listed_after_dead = svc.list_sessions()["sessions"]
+            self.assertFalse(
+                any(item["key"] == "k_r3" and item["state"] == "active" for item in listed_after_dead)
+            )
+            await svc.shutdown()
 
 
 if __name__ == "__main__":

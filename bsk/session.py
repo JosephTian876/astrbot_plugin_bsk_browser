@@ -785,12 +785,18 @@ class SessionManager:
             return False
         if exc.reason in OUTCOME_UNKNOWN_REASONS:
             return False
-        data = exc.data if isinstance(exc.data, dict) else {}
-        if data.get("session_id") or data.get("final_url") or data.get("url") or data.get("observation"):
-            return False
+        for node in SessionManager._error_payload_nodes(exc):
+            if (
+                node.get("session_id")
+                or node.get("final_url")
+                or node.get("url")
+                or node.get("observation")
+                or node.get("tab_id") is not None
+            ):
+                return False
         if exc.code == CODE_UNSUPPORTED or exc.reason == "unsupported_feature":
             return True
-        combined = f"{exc.message}\n{exc.stderr}".lower()
+        combined = f"{exc.message}\n{exc.friendly}\n{getattr(exc, 'stderr', '')}".lower()
         return (
             "unexpected argument '--scope'" in combined
             or "found argument '--scope'" in combined
@@ -868,10 +874,24 @@ class SessionManager:
 
                 for attempt in range(1, MAX_ATTEMPTS + 1):
                     sid = entry.session.session_id
-                    argv = ["open", url, *extra, "--session", sid, "--json"]
+                    raw_argv = ["open", url, *extra, "--session", sid, "--json"]
+                    coop_mode = classify_command_coop(raw_argv)
+                    used_receipt: CoopReceipt | None = None
+                    used_bootstrap = False
+                    prev_receipt = entry.coop_receipts.get(None)
+                    prev_policy = prev_receipt.control_policy if prev_receipt is not None else ""
                     try:
+                        effective_argv, used_receipt, used_bootstrap = (
+                            await self._prepare_coop_args(
+                                entry,
+                                raw_argv,
+                                mode=coop_mode,
+                                tab_id=None,
+                                timeout=effective_timeout,
+                            )
+                        )
                         result = await self._runner.run_or_raise(
-                            argv, timeout=effective_timeout
+                            effective_argv, timeout=effective_timeout
                         )
                     except BskOutcomeUnknown as exc:
                         self._invalidate_tab_receipt(entry, None)
@@ -907,21 +927,29 @@ class SessionManager:
                             entry,
                             exc,
                             tab_id=None,
-                            used_receipt=None,
-                            used_bootstrap=False,
+                            used_receipt=used_receipt,
+                            used_bootstrap=used_bootstrap,
                         )
                         if isinstance(exc.data, dict) and (
                             isinstance(exc.data.get("post"), dict)
                             or isinstance(exc.data.get("sync"), dict)
                         ):
                             self._ingest_response_receipt(
-                                entry, exc.data, requested_tab_id=None
+                                entry,
+                                exc.data,
+                                requested_tab_id=None,
+                                raw_args=raw_argv,
+                                fallback_policy=prev_policy,
                             )
                         raise
                     else:
                         self._invalidate_tab_receipt(entry, None)
                         self._ingest_response_receipt(
-                            entry, result.data, requested_tab_id=None
+                            entry,
+                            result.data,
+                            requested_tab_id=None,
+                            raw_args=raw_argv,
+                            fallback_policy=prev_policy,
                         )
                         entry.had_sync = True
                         entry.bootstrap_blank = False
@@ -947,31 +975,36 @@ class SessionManager:
                     cold_argv, timeout=max(effective_timeout, self._start_timeout)
                 )
             except BskError as exc:
-                # 若失败载荷已携带新建出的 session_id，立即纳管落盘（防孤儿窗口），必要时标 uncertain。
-                if isinstance(exc.data, dict):
-                    partial = BskSession.from_json(exc.data)
-                    if partial.is_valid() and not self._is_session_id_owned_by_other(
-                        partial.session_id, exclude_entry=entry
-                    ):
-                        if not partial.browser_instance_id and resolved_browser:
-                            partial.browser_instance_id = resolved_browser
-                        if partial.agent_window_id <= 0:
-                            await self._enrich_agent_window_id(partial)
-                        self._journal_add(partial)
-                        if entry.closed:
-                            with contextlib.suppress(Exception):
-                                await self._stop_session_id(partial.session_id)
-                        else:
-                            _adopt(entry.session, partial)
-                            self._reset_coop_state(entry)
-                            entry.last_used = self._clock()
-                            self._counters["started"] += 1
-                            if isinstance(exc, BskOutcomeUnknown) or (
-                                exc.reason in OUTCOME_UNKNOWN_REASONS
-                            ):
-                                self._invalidate_tab_receipt(entry, None)
-                                self._mark_uncertain(entry, f"命令结果未知：{exc.message}")
-                        raise
+                # 若失败载荷（含真实 bsk 0.7.1 导航超时嵌套 data.session_id）已携带新建出的 session_id，
+                # 立即纳管落盘（防孤儿窗口），必要时标 uncertain。
+                partial: BskSession | None = None
+                for node in self._error_payload_nodes(exc):
+                    candidate_sess = BskSession.from_json(node)
+                    if candidate_sess.is_valid():
+                        partial = candidate_sess
+                        break
+                if partial is not None and not self._is_session_id_owned_by_other(
+                    partial.session_id, exclude_entry=entry
+                ):
+                    if not partial.browser_instance_id and resolved_browser:
+                        partial.browser_instance_id = resolved_browser
+                    if partial.agent_window_id <= 0:
+                        await self._enrich_agent_window_id(partial)
+                    self._journal_add(partial)
+                    if entry.closed:
+                        with contextlib.suppress(Exception):
+                            await self._stop_session_id(partial.session_id)
+                    else:
+                        _adopt(entry.session, partial)
+                        self._reset_coop_state(entry)
+                        entry.last_used = self._clock()
+                        self._counters["started"] += 1
+                        if isinstance(exc, BskOutcomeUnknown) or (
+                            exc.reason in OUTCOME_UNKNOWN_REASONS
+                        ):
+                            self._invalidate_tab_receipt(entry, None)
+                            self._mark_uncertain(entry, f"命令结果未知：{exc.message}")
+                    raise
                 if self._is_cold_open_unsupported_error(exc):
                     self._cold_open_supported = False
                     return None, None
@@ -1021,7 +1054,9 @@ class SessionManager:
 
             _adopt(entry.session, fresh)
             self._reset_coop_state(entry)
-            self._ingest_response_receipt(entry, data, requested_tab_id=None)
+            self._ingest_response_receipt(
+                entry, data, requested_tab_id=None, raw_args=cold_argv
+            )
             entry.had_sync = True
             entry.bootstrap_blank = False
             entry.last_used = self._clock()
@@ -1185,7 +1220,10 @@ class SessionManager:
                         or isinstance(exc.data.get("sync"), dict)
                     ):
                         self._ingest_response_receipt(
-                            entry, exc.data, requested_tab_id=target_tab
+                            entry,
+                            exc.data,
+                            requested_tab_id=target_tab,
+                            raw_args=raw_args,
                         )
                     # 只读型严格动作（目前仅 screenshot --full-page）遇到过期观察凭证时，
                     # 无页面写副作用，清掉旧凭证并在下一轮自动重同步重试一次。
@@ -1203,6 +1241,8 @@ class SessionManager:
 
                     raise
 
+                prev_receipt = entry.coop_receipts.get(target_tab) or entry.coop_receipts.get(None)
+                prev_policy = prev_receipt.control_policy if prev_receipt is not None else ""
                 self._record_coop_success(
                     entry,
                     raw_args,
@@ -1210,7 +1250,13 @@ class SessionManager:
                     tab_id=target_tab,
                     used_receipt=used_receipt,
                 )
-                self._ingest_response_receipt(entry, result.data, requested_tab_id=target_tab)
+                self._ingest_response_receipt(
+                    entry,
+                    result.data,
+                    requested_tab_id=target_tab,
+                    raw_args=raw_args,
+                    fallback_policy=prev_policy,
+                )
                 self._touch(entry)
                 return result
 
@@ -1255,26 +1301,65 @@ class SessionManager:
         self._logger.info("已解除会话 %s 的不确定写保护状态", key)
         return True
 
-    @classmethod
     def _ingest_response_receipt(
-        cls,
+        self,
         entry: _Entry,
         data: Any,
         *,
         requested_tab_id: int | None = None,
+        raw_args: Sequence[str] | None = None,
+        fallback_policy: str = "",
     ) -> None:
         """若命令返回（如 ``bsk open`` / ``bsk sync`` / ``bsk plan`` / ``bsk step``）自带新凭证，顺手更新本地缓存。"""
         if not isinstance(data, dict):
             return
         candidate: Any = data
-        if "context_id" not in data:
+        if "context_id" not in data and "ctx" not in data:
             if isinstance(data.get("post"), dict):
                 candidate = data["post"]
             elif isinstance(data.get("sync"), dict):
                 candidate = data["sync"]
-        receipt = CoopReceipt.from_sync_json(candidate)
+        if not isinstance(candidate, dict):
+            return
+
+        explicit_strict = bool(
+            raw_args
+            and (
+                "--policy=strict" in raw_args
+                or any(
+                    raw_args[i] == "--policy"
+                    and i + 1 < len(raw_args)
+                    and str(raw_args[i + 1]).strip().lower() == "strict"
+                    for i in range(len(raw_args))
+                )
+            )
+        )
+        cap_known_no_policy = (
+            self._coop_capability is not None
+            and not self._coop_capability.supports_policy
+        )
+        default_policy = ""
+        if explicit_strict or entry.force_strict_policy:
+            default_policy = "strict"
+        elif not cap_known_no_policy:
+            existing = entry.coop_receipts.get(requested_tab_id) or entry.coop_receipts.get(None)
+            inherited_policy = (
+                existing.control_policy
+                if (existing is not None and existing.control_policy)
+                else fallback_policy
+            )
+            if inherited_policy:
+                default_policy = inherited_policy
+            elif (
+                (self._coop_capability is not None and self._coop_capability.supports_policy)
+                or (isinstance(candidate.get("ctx"), str) and bool(candidate["ctx"].strip()))
+                or (raw_args and str(raw_args[0]) in ("open", "sync", "step", "plan"))
+            ):
+                default_policy = "target"
+
+        receipt = CoopReceipt.from_sync_json(candidate, default_policy=default_policy)
         if receipt is not None:
-            cls._store_receipt(entry, receipt, requested_tab_id=requested_tab_id)
+            self._store_receipt(entry, receipt, requested_tab_id=requested_tab_id)
             entry.had_sync = True
             entry.bootstrap_blank = False
 
@@ -2226,6 +2311,7 @@ class SessionManager:
         if not cap.supported:
             return raw_args, None, False
 
+        orig_mode = mode
         if cap.supports_relaxed_unshared:
             mode = classify_command_coop(raw_args, relaxed_unshared=True)
             if mode == COOP_MODE_NONE:
@@ -2233,7 +2319,7 @@ class SessionManager:
 
         receipt = entry.coop_receipts.get(tab_id)
         if (
-            mode == COOP_MODE_STRICT_BOOTSTRAP
+            orig_mode == COOP_MODE_STRICT_BOOTSTRAP
             and tab_id is None
             and entry.bootstrap_blank
             and receipt is None
@@ -2259,11 +2345,12 @@ class SessionManager:
                     entry, cap, tab_id=tab_id, timeout=timeout
                 )
             except BskError as exc:
-                # 引导/脱离类动作（navigate <url> / emulate / window resize / tab close）
+                # 引导/脱离类动作（open / navigate <url> / emulate / window resize / tab close）
                 # 遇到新开空白页或加载失败页（frame_unobservable / page_load_failed 等）时，
-                # 不应被 sync 卡死，直接交给 bsk 自身判定是否允许免凭证引导/关闭。
+                # 不应被 sync 卡死（即使 relaxed_unshared 已将其降权为 targeted），
+                # 直接交给 bsk 自身判定是否允许免凭证引导/关闭。
                 if (
-                    mode == COOP_MODE_STRICT_BOOTSTRAP
+                    orig_mode == COOP_MODE_STRICT_BOOTSTRAP
                     and exc.reason in COOPERATION_UNOBSERVABLE_REASONS
                 ):
                     return raw_args, None, True

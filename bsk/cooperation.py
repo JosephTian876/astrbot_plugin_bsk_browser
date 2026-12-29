@@ -257,11 +257,15 @@ class CoopReceipt:
     observation_consumed: bool = False
 
     @classmethod
-    def from_sync_json(cls, data: Any) -> CoopReceipt | None:
-        """从 ``cooperate sync --json`` 载荷提取凭证；无有效 ``context_id`` 返回 None。"""
+    def from_sync_json(
+        cls, data: Any, *, default_policy: str = ""
+    ) -> CoopReceipt | None:
+        """从 ``cooperate sync --json`` / ``open`` / ``sync`` / ``step`` / ``plan`` 载荷提取凭证；无有效 ``context_id`` 返回 None。"""
         if not isinstance(data, dict):
             return None
         raw_ctx = data.get("context_id")
+        if not isinstance(raw_ctx, str) or not raw_ctx.strip():
+            raw_ctx = data.get("ctx")
         if not isinstance(raw_ctx, str) or not raw_ctx.strip():
             return None
 
@@ -270,6 +274,8 @@ class CoopReceipt:
 
         raw_policy = data.get("control_policy")
         control_policy = raw_policy.strip().lower() if isinstance(raw_policy, str) else ""
+        if not control_policy and default_policy:
+            control_policy = str(default_policy).strip().lower()
 
         raw_kind = data.get("kind")
         kind = raw_kind.strip().lower() if isinstance(raw_kind, str) else ""
@@ -556,6 +562,9 @@ def classify_command_coop(
         if _has_flag(args, "--expect") and not _has_flag(args, "--observation"):
             return COOP_MODE_TARGETED
         return COOP_MODE_STRICT
+
+    if cmd == "open":
+        return COOP_MODE_TARGETED if relaxed_unshared else COOP_MODE_STRICT_BOOTSTRAP
 
     if cmd == "navigate":
         pos = _positional_args(args, cmd="navigate")

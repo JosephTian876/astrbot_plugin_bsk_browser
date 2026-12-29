@@ -1920,7 +1920,12 @@ class BskService(_V040ServiceMixin):
         for key, session_id in self._owned().items():
             seen_keys.add(key)
             entry = entries.get(key)
-            if entry is not None and not getattr(entry, "closed", False):
+            entry_live_sid = (
+                getattr(getattr(entry, "session", None), "session_id", "")
+                if entry is not None and not getattr(entry, "closed", False)
+                else ""
+            )
+            if entry_live_sid:
                 state = "active"
             elif session_id and session_id in pending:
                 state = "pending_cleanup"
@@ -3059,7 +3064,8 @@ class BskService(_V040ServiceMixin):
         elif step_action == "fill":
             params["value"] = str(opts.get("value", ""))
             if opts.get("no_clear") is True:
-                params["no_clear"] = True
+                # 对照真实 bsk 0.7.1 FillParams（deny_unknown_fields）：字段为 clear_before，非 no_clear。
+                params["clear_before"] = False
             if opts.get("timeout_ms") is not None:
                 params["timeout_ms"] = opts["timeout_ms"]
         elif step_action == "select":

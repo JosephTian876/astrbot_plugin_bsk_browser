@@ -366,7 +366,8 @@ class _V040ServiceMixin:
                     timeout=open_timeout,
                 )
             except BskError:
-                # 若冷启动在建窗后导航失败并纳管了局部会话，立刻登记 _owned 避免对 list_sessions 隐身。
+                # 若冷启动在建窗后导航失败并纳管了局部会话，立刻登记 _owned 避免对 list_sessions 隐身；
+                # 若原热会话遇 BskSessionGone 已清空 session_id 且冷重建失败，同步清掉失效 _owned 条目。
                 entries_map = getattr(self.sessions, "_entries", None)
                 if isinstance(entries_map, dict):
                     adopted = entries_map.get(target_key)
@@ -378,6 +379,10 @@ class _V040ServiceMixin:
                     if adopted_sid:
                         self._owned()[target_key] = adopted_sid
                         self._current_key_slot()[0] = target_key
+                    elif adopted is not None:
+                        self._owned().pop(target_key, None)
+                        if self._current_key_slot()[0] == target_key:
+                            self._current_key_slot()[0] = None
                 raise
             if session is not None and fast_result is not None:
                 data = fast_result.data if isinstance(fast_result.data, dict) else {}
