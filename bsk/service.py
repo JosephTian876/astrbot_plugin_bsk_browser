@@ -1428,7 +1428,7 @@ class BskService(_V040ServiceMixin):
         """关闭全部会话，并优雅停止插件托管的前台 daemon（若有）。插件 ``terminate()`` 调用。"""
         closed = await self.sessions.release_all()
         supervisor = getattr(self, "daemon", None)
-        if supervisor is not None and getattr(supervisor, "owns_process", False):
+        if supervisor is not None:
             try:
                 await supervisor.stop()
             except Exception as exc:  # noqa: BLE001
@@ -2715,11 +2715,6 @@ class BskService(_V040ServiceMixin):
                 opts["key"] = opts.pop(alias)
         session_key = self._resolve(key)
 
-        if action == "upload":
-            return await self._interact_upload(session_key, tab_id=tab_id, opts=opts)
-        if action == "download":
-            return await self._interact_download(session_key, tab_id=tab_id, opts=opts)
-
         sync_after = bool(opts.pop("sync_after", False))
         until_visible = str(opts.pop("until_visible", "") or "").strip()
         wait_timeout_ms = opts.pop("wait_timeout_ms", None)
@@ -2730,7 +2725,7 @@ class BskService(_V040ServiceMixin):
 
         if sync_after or until_visible:
             step_action = action.replace("_", "-")
-            if step_action in ("focus", "blur"):
+            if step_action in ("focus", "blur", "upload", "download"):
                 raise BskError(
                     f"{action} 不支持 sync_after",
                     friendly=f"「{action}」不支持 sync_after / until_visible，请分步执行或改用 bsk_session(action=\"sync\")。",
@@ -2754,6 +2749,11 @@ class BskService(_V040ServiceMixin):
             step_res["action"] = action
             step_res["synced"] = True
             return step_res
+
+        if action == "upload":
+            return await self._interact_upload(session_key, tab_id=tab_id, opts=opts)
+        if action == "download":
+            return await self._interact_download(session_key, tab_id=tab_id, opts=opts)
 
         argv, readonly = self._build_interact_args(action, opts)
         result = await self.sessions.execute(

@@ -197,6 +197,7 @@ class DaemonSupervisor:
         self._logger = logger or NULL_LOGGER
         self._proc: asyncio.subprocess.Process | None = None
         self._start_lock = asyncio.Lock()
+        self._stopped: bool = False
         self.last_probe_code: str = ""
         self.self_healed: bool = False
 
@@ -216,8 +217,15 @@ class DaemonSupervisor:
     async def recover_from_breakaway(self, *, ready_timeout: float = 5.0) -> bool:
         """Windows ``os error 5`` / Job Object breakaway 守护自愈入口（并发安全，仅拉起一次）。"""
         async with self._start_lock:
+            if self._stopped:
+                return False
             if self.owns_process:
-                return True
+                if await self._probe_running():
+                    return True
+                stale_proc = self._proc
+                self._proc = None
+                if stale_proc is not None:
+                    await self._terminate_process(stale_proc)
             self._logger.warning(
                 "检测到 Windows Job Object breakaway（os error 5），正在自动切换前台守护自愈模式启动 bsk daemon…"
             )
@@ -225,6 +233,8 @@ class DaemonSupervisor:
             if started:
                 self.self_healed = True
                 return True
+            if self._stopped:
+                return False
             # 若外部 daemon 刚刚就绪，也允许调用方重试一次。
             return await self._probe_running()
 
@@ -271,8 +281,15 @@ class DaemonSupervisor:
             return await self._ensure_started_unlocked(ready_timeout=ready_timeout)
 
     async def _ensure_started_unlocked(self, *, ready_timeout: float = 5.0) -> bool:
+        if self._stopped:
+            return False
         if self.owns_process:
-            return True
+            if await self._probe_running():
+                return True
+            stale_proc = self._proc
+            self._proc = None
+            if stale_proc is not None:
+                await self._terminate_process(stale_proc)
         if await self._probe_running():
             self._logger.info("检测到外部 bsk daemon 已在运行，前台托管器保持观望且不会接管其生命周期。")
             return False
@@ -284,6 +301,9 @@ class DaemonSupervisor:
             return False
 
         daemon_idle_val = await self._resolve_daemon_idle()
+        if self._stopped:
+            return False
+
         argv = [
             exe,
             "daemon",
@@ -299,7 +319,7 @@ class DaemonSupervisor:
         env["BSK_DAEMON_IDLE"] = daemon_idle_val
 
         try:
-            self._proc = await asyncio.create_subprocess_exec(
+            proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.DEVNULL,
@@ -312,28 +332,51 @@ class DaemonSupervisor:
             self._proc = None
             return False
 
+        if self._stopped:
+            await self._terminate_process(proc)
+            self._proc = None
+            return False
+        self._proc = proc
+
         # 轮询就绪（最多 ready_timeout 秒）
         deadline = asyncio.get_running_loop().time() + max(0.5, float(ready_timeout))
         while asyncio.get_running_loop().time() < deadline:
-            if self._proc.returncode is not None:
+            if self._stopped:
+                self._proc = None
+                await self._terminate_process(proc)
+                return False
+            if proc.returncode is not None:
                 self._logger.warning(
-                    "托管的前台 bsk daemon 提前退出（code=%s）", self._proc.returncode
+                    "托管的前台 bsk daemon 提前退出（code=%s）", proc.returncode
                 )
                 self._proc = None
                 return False
             if await self._probe_running():
-                self._logger.info("前台托管 bsk daemon 已就绪（pid=%s）", self._proc.pid)
+                if self._stopped:
+                    self._proc = None
+                    await self._terminate_process(proc)
+                    return False
+                self._logger.info("前台托管 bsk daemon 已就绪（pid=%s）", proc.pid)
                 return True
             await asyncio.sleep(0.2)
 
-        self._logger.warning("托管的前台 bsk daemon 在 %.1f 秒内未就绪。", ready_timeout)
-        return self.owns_process
+        if not self._stopped and proc.returncode is None and await self._probe_running():
+            if not self._stopped:
+                self._logger.info("前台托管 bsk daemon 已就绪（pid=%s）", proc.pid)
+                return True
 
-    async def stop(self, *, grace_sec: float = 3.0) -> bool:
-        """优雅关闭由本托管器启动的前台 daemon（绝不关闭外部进程）。"""
-        proc = self._proc
+        self._logger.warning(
+            "托管的前台 bsk daemon 在 %.1f 秒内未就绪，已清理未响应子进程。", ready_timeout
+        )
         self._proc = None
-        if proc is None or proc.returncode is not None:
+        await self._terminate_process(proc)
+        return False
+
+    async def _terminate_process(
+        self, proc: asyncio.subprocess.Process, *, grace_sec: float = 3.0
+    ) -> bool:
+        """优雅终止指定受管子进程，超时强杀，绝不抛异常。"""
+        if proc.returncode is not None:
             return False
         with contextlib.suppress(Exception):
             if proc.stdin is not None and not proc.stdin.is_closing():
@@ -349,3 +392,15 @@ class DaemonSupervisor:
                 await proc.wait()
         self._logger.info("已关闭插件托管的前台 bsk daemon（pid=%s）。", proc.pid)
         return True
+
+    async def stop(self, *, grace_sec: float = 3.0) -> bool:
+        """优雅关闭由本托管器启动的前台 daemon（并发安全，绝不关闭外部进程）。"""
+        # 先置位 _stopped，令正在就绪轮询或拉起中的 _ensure_started_unlocked 立即收手退出，
+        # 再在 _start_lock 下收尾清理，彻底消灭 AttributeError 与孤儿进程竞态。
+        self._stopped = True
+        async with self._start_lock:
+            proc = self._proc
+            self._proc = None
+            if proc is None:
+                return False
+            return await self._terminate_process(proc, grace_sec=grace_sec)

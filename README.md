@@ -150,7 +150,7 @@ bsk --version
 
 ## 5. 配置项说明
 
-在 AstrBot WebUI 的插件配置页可以修改以下 **27 项**。默认值以下表为准（与 `_conf_schema.json`、`bsk/config.py` 经自动化测试 100% 校验一致）。
+在 AstrBot WebUI 的插件配置页可以修改以下 **31 项**。默认值以下表为准（与 `_conf_schema.json`、`bsk/config.py` 经自动化测试 100% 校验一致）。
 
 | 配置项 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
@@ -166,7 +166,11 @@ bsk --version
 | `idle_release_sec` | 浮点 | `240.0` | 空闲多久主动关掉浏览器会话并归还借用标签页（范围 **60–3600 秒**，默认 4 分钟）。插件会自动将 `bsk` 的 `BSK_SESSION_IDLE` 设为「本项 + 60 秒」，避免 `bsk` 抢先回收。 |
 | `screenshot_dir` | 字符串 | `""`（空） | 截图保存目录。留空默认落在插件数据目录下的 `shots`（`data/plugin_data/astrbot_plugin_bsk_browser/shots`）并定期清理。 |
 | `journal_path` | 字符串 | `""`（空） | 会话所有权台账位置。留空默认落在插件数据目录下的 `sessions.json`，用于 AstrBot 意外崩溃重启后精确回收本插件遗留窗口。 |
-| `max_page_chars` | 整数 | `3000` | 单次读网页或执行 JS 返回给模型的字符上限（范围 200–20000）。配合 `sync(find=...)` 或 `read`/`extract` 可进一步节省上下文。 |
+| `max_page_chars` | 整数 | `8000` | 单次读网页或执行 JS 返回给模型的字符上限（范围 `0–50000`，`0` 表示完全信任 `bsk 0.7.1+` 原生 4–6 KiB 紧凑预算不做二次截断，正数截断时尽量保留尾部恢复提示）。配合 `sync(find=...)` 或 `read`/`extract` 可进一步节省上下文。 |
+| `vom_render_mode` | 字符串 | `"native"` | 页面 VOM 渲染模式。`native`（默认）原生透传 `bsk 0.7.x` VOM v2 树状缩进、全部 `@eN` 元素与 `@vom-diff 1` 增量块；`legacy_summary` 回退旧版中文平铺摘要。 |
+| `controller_name` | 字符串 | `""`（空） | 浏览器控制条显示名称（1–80 字符，可选）。留空且已联动陪伴小屋 CEP v2 时自动读取当前角色公开昵称。 |
+| `controller_color` | 字符串 | `""`（空） | 浏览器控制条徽章颜色（`#RRGGBB`，可选，需配合显示名称生效）。留空时优先读取 CEP 角色主题色。 |
+| `controller_project` | 字符串 | `""`（空） | 浏览器控制条项目标签（1–120 字符，如 `AstrBot`，可选）。 |
 | `legacy_tools` | 布尔 | `false` | 是否注册旧版兼容工具（`bsk_screenshot`/`bsk_close`/`bsk_status`/`bsk_logs`/`bsk_load_tools`）。**v0.6.0 起默认关闭且零能力损失**：环境诊断已合入 `bsk_session`，整页与直发聊天截图已合入 `bsk_inspect`，默认仅激活 **9 个精干静态核心工具**，每轮节省约 2,500–4,200 字符固定工具定义开销；老提示词仍需旧工具名时可随时开启。`bsk_evaluate` 不受本项影响。 |
 | `legacy_fringe_tools` | 布尔 | `false` | 是否注册罕见的 3 个旧工具：`bsk_open`、`bsk_read`、`bsk_act`。默认关闭，仅在 `legacy_tools=true` 且旧提示词仍直接引用这三个名字时开启。 |
 | `lazy_debug_tool` | 布尔 | `true` | 兼容保留项。自 v0.3.3 起，为杜绝轮中改写工具列表击穿大模型 KV 前缀缓存，`bsk_debug` 始终在启动期静态注册（在 AstrBot `deferred_tool_search` 模式下原生进入延迟工具索引池、常规对话零线协议开销），`bsk_load_tools` 保留为纯只读引导入口。 |
@@ -177,7 +181,7 @@ bsk --version
 | `allowed_upload_dirs` | 列表 | `[]`（空） | 允许上传文件的额外本地目录白名单（仅 `enable_upload=true` 时生效）。留空时仅允许插件数据目录下的 `uploads/` 文件夹；切勿填写包含密钥、配置或私人资料的目录。 |
 | `enable_download` | 布尔 | `true` | 允许捕获网页下载文件（`bsk_interact(action="download")`）。强制落盘到插件安全下载目录 `downloads/<session>/`，防路径穿越并按体积上限自动清理。 |
 | `max_download_mb` | 整数 | `50` | 单个网页下载文件允许保留的最大体积（MB，范围 1–500）。超出上限自动删除并提示，避免撑满磁盘。 |
-| `manage_daemon` | 布尔 | `false` | 由插件托管前台 `bsk daemon start --foreground`（Windows 受限环境专用，默认关闭）。仅当外层环境禁止 `bsk` 自动拉起独立后台守护进程（如 Job Object breakaway 限制）时开启；绝不误关外部已有 daemon。 |
+| `manage_daemon` | 布尔 | `false` | 由插件托管前台 `bsk daemon start --foreground`（Windows 受限环境专用，默认关闭）。仅当外层环境禁止 `bsk` 自动拉起独立后台守护进程（如 Job Object breakaway 限制）时开启；另支持遇到 Windows `os error 5` 自动切换前台守护自愈并按版本自适应 `--daemon-idle`；绝不误关外部已有 daemon。 |
 | `enable_video` | 布尔 | `false` | 选配静态扩展工具：开启后在启动期静态启用 `bsk_video`（将任务标签页录制为 H.264 MP4 并导出到安全目录 `videos/`）。改完请重载插件。 |
 | `enable_record` | 布尔 | `false` | 选配静态扩展工具：开启后在启动期静态启用 `bsk_record`（将用户在浏览器中的操作录制成语义 Trace 到 `traces/`）。改完请重载插件。 |
 | `enable_recipe` | 布尔 | `false` | 选配静态扩展工具：开启后在启动期静态启用 `bsk_recipe`（管理与回放已审核的浏览器自动化工作流配方）。改完请重载插件。 |
@@ -245,29 +249,29 @@ bsk --version
 
 | 工具名 | 做什么 | `action` 取值 | 模型通常在什么时候调用 |
 |---|---|---|---|
-| `bsk_session` | 管理会话、一键打开与增量同步、等待人工交还、环境诊断（含探测版脱敏诊断包导出）与 Firefox BiDi 增强模式。 | `start`、`stop`、`list`、`open`、`sync`、`wait`、`status`、`browsers`、`diagnostics`、`browser_enhance`、`browser_enhance_status`、`browser_restore_normal`（12 个） | 优先用 `open` 一键打开并紧凑同步、用 `sync` 增量同步（支持 `compact`/`find`/`start_line`/`save_full`）；用户接管标签页后用 `wait` 等待交还；排查版本漂移与连接状态用 `status` / `browsers`（支持非管理员自助排查）；`diagnostics` 在 `bsk >= 0.7.2` 上导出脱敏诊断包到 `diagnostics/`。 |
+| `bsk_session` | 管理会话、单子进程一键打开与增量同步、控制条角色徽章/显式前置（`focus`）、等待人工交还、环境诊断与 Firefox BiDi 增强模式。 | `start`、`stop`、`list`、`open`、`sync`、`wait`、`status`、`browsers`、`diagnostics`、`browser_enhance`、`browser_enhance_status`、`browser_restore_normal`（12 个） | 优先用 `open` 一键打开并紧凑同步（冷启动自动隔离 `--scope`、单子进程建会导航并缓存协作凭证；支持 `focus=true` 与 `agent_name`/`project`/`controller_color` 徽章）；用 `sync` 增量同步（支持 `compact`/`find`/`start_line`/`save_full`）；用户接管标签页后用 `wait` 等待交还；排查版本漂移与连接状态用 `status` / `browsers`（支持非管理员自助排查）；`diagnostics` 在 `bsk >= 0.7.2` 上导出脱敏诊断包到 `diagnostics/`。 |
 | `bsk_page` | 页面导航、历史前后退、刷新、等待加载与等待元素就绪。 | `navigate`、`back`、`forward`、`reload`、`wait`、`wait_for_element`、`wait_ms`（7 个） | 打开网址、刷新（可 `hard` 绕缓存）、等待页面生命周期，或用 `wait_for_element` 等待目标元素进入 `visible`/`hidden`/`attached`/`detached` 状态。 |
-| `bsk_inspect` | 读取与无 JS 结构化抽取页面内容、离线查阅观察文件、按条件过滤控制台/网络日志，以及**整页/直发聊天截图**。 | `observe`、`snapshot`、`html`、`screenshot`、`console`、`network`、`read`、`extract`、`view`（9 个） | 读页面用 `observe`（支持 `probe_hover`）；无 JS 读字段/抽表格列表用 `read` / `extract`（`csv` 自动安全落盘到沙箱并返回路径与预览，支持 `csv_safe`）；`network` 支持 `failed` / `url` 过滤，`console` 支持 `level` / `include_browser` 过滤；`screenshot` 支持 `full_page=true`、`scope` 与 `send_to_user=true` 直接发图。 |
+| `bsk_inspect` | 读取与无 JS 结构化抽取页面内容、离线查阅观察文件、按条件过滤控制台/网络日志，以及**视觉模型直返看图 + 整页/直发聊天截图**。 | `observe`、`snapshot`、`html`、`screenshot`、`console`、`network`、`read`、`extract`、`view`（9 个） | 读页面用 `observe`（支持 `probe_hover`，默认原生透传 VOM v2）；无 JS 读字段/抽表格列表用 `read` / `extract`（`csv` 自动安全落盘到沙箱并返回路径与预览，支持 `csv_safe`）；`network` 支持 `failed` / `url` 过滤，`console` 支持 `level` / `include_browser` 过滤；`screenshot` 支持 `full_page=true`、`scope`、`return_image_to_llm`（视觉模型直返 `ImageContent` 看图）与 `send_to_user=true` 直接发图。 |
 | `bsk_plan` | 多步原子批处理与单步同步执行（显著削减对话轮次，遇错完整返回进度、副作用状态与 `post` 页面观察）。 | `run`、`step`（2 个） | 需要连续填表、勾选、点击搜索并等待结果时，用 `run` 一次性按序提交 1–20 步（单步前置断言 `expect` 写在 `steps[i]` 内）；单步同步用 `step`（9 个动作，支持顶层 `expect`）。 |
 | `bsk_ledger` | 查看或核销 Intent WAL 中挂起的未知状态操作台账。 | `status`、`resolve`（2 个） | 当上一步写操作因断连进入 `uncertain` 写保护态时，先通过 `status` 或人工观察确认真实状态，再用 `resolve` 安全解除写保护（不必销毁整条会话）。 |
 | `bsk_debug` ⚠️ | 网络抓包与调试：性能分析、请求证据、导出与显式流量控制。**启动期静态注册**。 | `performance`、`aggregate`、`duplicates`、`capabilities`、`activity`、`wait`、`pin`、`unpin`、`start`、`stop`、`status`、`requests`、`request`、`operations`、`operation`、`console`、`pages`、`export`、`rules`、`rule_add`、`rule_enable`、`rule_disable`、`rule_remove`、`replay`（24 个） | 排查接口返回、慢请求、重复请求，或拦截/改写/重放请求。⚠️ `replay` 会带着登录态重发真实请求（可能改动服务端数据）；`rule_add` / `rule_enable` 能改写或伪造返回。 |
-| `bsk_interact` | 与页面交互：点击、输入、按键（支持 `@eN` 与 CSS 选择器）、滚动、拖拽、白名单上传与安全沙箱下载。 | `click`、`hover`、`wheel`、`scroll-to`、`focus`、`blur`、`fill`、`select`、`press`、`drag`、`upload`、`download`（12 个） | 点击、填表、拖拽排序，或在开启对应配置后受沙箱保护地上传/下载文件。支持 `no_popup_tracking`、`trusted`（Firefox 增强）与 `expect` 前置断言。 |
+| `bsk_interact` | 与页面交互：点击、输入、按键（支持 `@eN` 与 CSS 选择器）、滚动、拖拽、单轮操作合并同步（`sync_after`）、白名单上传与安全沙箱下载。 | `click`、`hover`、`wheel`、`scroll-to`、`focus`、`blur`、`fill`、`select`、`press`、`drag`、`upload`、`download`（12 个） | 点击、填表、拖拽排序，或在开启对应配置后受沙箱保护地上传/下载文件。支持 `sync_after=true` / `until_visible`（经 `bsk step` 一次完成操作与页面同步）、`no_popup_tracking`、`trusted`（Firefox 增强）与 `expect` 前置断言。 |
 | `bsk_tabs` | 管理当前会话可见的标签页。 | `list`、`create`、`select`、`close`、`borrow`、`return`（6 个） | 多页切换，或用 `borrow` 临时借用用户已打开的标签页、用完 `return` 归还（停止会话时自动归还）。 |
 | `bsk_assist` | 窗口尺寸、完整设备模拟、求助真人、原生 JS 弹窗处理与挂起操作恢复（含挂起下载落盘）。 | `resize`、`emulate`、`request-help`、`dialog_status`、`dialog_accept`、`dialog_dismiss`、`operation_await`、`operation_cancel`（8 个） | 响应式与设备模拟（支持预设及 `dpr`/`ua`/`touch` 等进阶覆盖）；遇到扫码/验证码用 `request-help`；遇到 `alert`/`confirm`/`prompt` 卡死（`EXIT_DIALOG_PENDING=6`）时用 `dialog_*` 与 `operation_await`（支持传 `filename` 安全保存挂起的下载）彻底解套。 |
 
-#### 选配静态扩展工具（默认静默关闭，3 个 / 13 action）
+#### 选配静态扩展工具（默认静默关闭，3 个 / 14 action）
 
 | 工具名 | 开启配置 | `action` 取值 | 说明 |
 |---|---|---|---|
 | `bsk_video` | `enable_video=true` | `start`、`status`、`stop`、`save`、`list`、`discard`（6 个） | 将任务标签页录制为 H.264 MP4 并导出至插件安全目录 `videos/`。 |
 | `bsk_record` | `enable_record=true` | `start`、`stop`（2 个） | 将用户在浏览器中的真实操作录制成语义 Trace 文件至 `traces/`。 |
-| `bsk_recipe` | `enable_recipe=true` | `list`、`show`、`draft`、`run`、`rm`（5 个） | 管理、起草并免逐轮推理回放已审核的浏览器自动化工作流配方。 |
+| `bsk_recipe` | `enable_recipe=true` | `list`、`show`、`draft`、`save`、`run`、`rm`（6 个） | 管理、起草、沙箱暂存校验保存（`save`）并免逐轮推理回放已审核的浏览器自动化工作流配方。 |
 
 几点需要知道的行为：
 
 - **`bsk_debug` 与全部静态工具的 KV 缓存保护**：自 v0.3.3 起彻底消除轮中动态改写 `req.func_tool`。开启 AstrBot 4.30+ `deferred_tool_search` 时，所有静态工具原生落入冻结延迟索引池，常规对话线协议 `tools` 前缀零额外抖动；常规模式下整段对话工具前缀字节稳定可缓存。
-- **`bsk_inspect(action="screenshot")` 支持整页与直接发图**：自 v0.4.0 起 `bsk_inspect` 已升级为异步生成器，支持 `full_page=true`、`scope` 与 `send_to_user=true`（通过 `event.image_result` 直接向聊天发图）。不再需要为了发图或整页截图而保留旧工具 `bsk_screenshot`。
-- **`bsk_session(start)` 的 `no_focus` 参数**：本插件始终在后台打开 Agent Window、不抢桌面焦点，保留该参数用于与 BrowserSkill 对齐。
+- **`bsk_inspect(action="screenshot")` 支持视觉模型直返看图、整页与直接发图**：`bsk_inspect` 支持 `full_page=true`、`scope`、`return_image_to_llm`（自动检测多模态模型并直返 `CallToolResult(ImageContent + TextContent)` 看图）与 `send_to_user=true`（通过 `event.image_result` 直接向聊天发图）。不再需要为了发图或整页截图而保留旧工具 `bsk_screenshot`。
+- **`bsk_session(start/open)` 的 `focus` 与控制条角色徽章**：默认在后台打开 Agent Window、不抢桌面焦点；需用户扫码/观察演示时可显式传 `focus=true` 弹到前台；支持 `agent_name`/`project`/`controller_color` 并自动读取配置或 CEP v2 角色公开身份。
 - **`bsk_assist(request-help)` 的 `outcome` 语义**：只有 `continued` 与 `completed` 表示真人已完成；`cancelled` / `timed_out` / `navigated` / `disabled` 均不是继续信号，插件会如实转达给模型。
 
 ### 6.2 兼容旧工具与高危工具分组
@@ -531,22 +535,22 @@ astrbot_plugin_bsk_browser/
 │   ├── paths.py             #   插件数据目录解析与降级（永不抛异常）
 │   ├── models.py            #   数据模型（Session、PageObservation、Shot、Result 等）
 │   ├── errors.py            #   7 档退出码（0–6）+ 129 项 RpcErrorReason 中文映射
-│   ├── config.py            #   27 项配置强类型解析、边界夹取、框架超时与 tool_schema_mode 探测
+│   ├── config.py            #   31 项配置强类型解析、边界夹取、框架超时与 tool_schema_mode 探测
 │   ├── cooperation.py       #   bsk 0.4.x–0.7.1 协作控制协议与凭证生命周期
-│   ├── daemon.py            #   CLI/Daemon/Extension 三方版本体检 + 可选前台 daemon 托管
+│   ├── daemon.py            #   CLI/Daemon/Extension 三方版本体检 + 可选前台 daemon 托管与自愈
 │   ├── sandbox.py           #   纯 Path.resolve().is_relative_to() 严格路径沙箱
 │   ├── runner.py            #   异步无黑框子进程调用（UTF-8、超时保护、BSK_SESSION_IDLE）
 │   ├── session.py           #   会话隔离、单会话并发锁、request-id 可恢复启动、Intent WAL 写保护
-│   ├── pages.py             #   VOM v1 / VOM v2 / @vom-diff 1 增量文本解析与摘要截断
+│   ├── pages.py             #   VOM v1 / VOM v2 原生透传 / @vom-diff 1 增量文本解析与摘要截断
 │   ├── shots.py             #   截图唯一路径、字节数与魔数校验、自动清理
 │   ├── journal.py           #   会话所有权台账（原子写 + 损坏容错）
-│   ├── tools.py             #   13 个静态工具族（94 action）规格唯一事实源、归一化与逐 action 校验
+│   ├── tools.py             #   13 个静态工具族（95 action）规格唯一事实源、归一化与逐 action 校验
 │   ├── service.py           #   核心业务编排
 │   └── service_v040.py      #   bsk 0.7.1 扩展编排 Mixin（plan/read/extract/dialog/ledger/BiDi/选配）
 ├── docs/                    # v0.5.0 架构图（PNG + 可交互 HTML + JSON 结构清单）
 ├── tests/                   # 单元测试、契约测试、合规/隐私/发布自检脚本
-├── metadata.yaml            # AstrBot 插件元信息（v0.5.1）
-├── _conf_schema.json        # 27 项配置 schema
+├── metadata.yaml            # AstrBot 插件元信息（v0.7.0）
+├── _conf_schema.json        # 31 项配置 schema
 ├── requirements.txt         # 纯标准库，零第三方依赖
 ├── ARCHITECTURE.md          # 架构设计、硬约束与关键决策文档
 └── CHANGELOG.md             # 变更日志

@@ -578,21 +578,56 @@ def render_native_vom(
     if limit <= note_cost:
         return rendered[:limit]
 
-    budget = limit - note_cost
+    tail_hints: list[str] = []
+    idx = len(cleaned_lines) - 1
+    while idx >= 0 and len(tail_hints) < 3 and _is_vom_tail_hint(cleaned_lines[idx]):
+        tail_hints.append(cleaned_lines[idx])
+        idx -= 1
+    tail_hints.reverse()
+    body_lines = cleaned_lines[: len(cleaned_lines) - len(tail_hints)] if tail_hints else cleaned_lines
+
+    tail_block = ""
+    min_body_room = len(body_lines[0]) if body_lines else 0
+    if tail_hints:
+        full_tail = "\n".join(tail_hints)
+        if limit - note_cost - (len(full_tail) + 1) >= min_body_room:
+            tail_block = full_tail
+        elif len(tail_hints) > 1:
+            last_hint = tail_hints[-1]
+            if limit - note_cost - (len(last_hint) + 1) >= min_body_room:
+                tail_block = last_hint
+
+    tail_cost = (len(tail_block) + 1) if tail_block else 0
+    budget = limit - note_cost - tail_cost
     kept: list[str] = []
     used = 0
-    for line in cleaned_lines:
+    for line in body_lines:
         cost = len(line) + (1 if kept else 0)
         if used + cost > budget:
             break
         kept.append(line)
         used += cost
 
+    suffix = TRUNCATION_NOTE + (f"\n{tail_block}" if tail_block else "")
     if not kept:
-        return rendered[: max(0, budget)] + "\n" + TRUNCATION_NOTE
-
-    out = "\n".join(kept) + "\n" + TRUNCATION_NOTE
+        out = rendered[: max(0, budget)] + "\n" + suffix
+    else:
+        out = "\n".join(kept) + "\n" + suffix
     return out[:limit] if len(out) > limit else out
+
+
+def _is_vom_tail_hint(line: str) -> bool:
+    """判断是否为 bsk VOM v2 尾部恢复提示行（如 ``[hint: ...]`` / ``bsk view ...``）。"""
+    stripped = line.strip()
+    if not stripped:
+        return False
+    lower = stripped.lower()
+    if stripped.startswith("[") and any(
+        lower.startswith(prefix)
+        for prefix in ("[hint", "[view", "[save", "[more", "[next", "[tip", "[note", "[truncated")
+    ):
+        return True
+    return "bsk view" in lower or "bsk sync --" in lower
 
 
 def summarize(

@@ -1211,6 +1211,12 @@ class BskBrowserPlugin(Star):
                         pass
 
         if not agent_name:
+            if args.get("project") or args.get("controller_color"):
+                raise BskError(
+                    "project / controller_color 缺少有效 agent_name",
+                    friendly="设置 project / controller_color 时需要同时提供 agent_name，或在插件配置中填写 controller_name（或连接陪伴小屋角色）。",
+                    code="invalid_params",
+                )
             return "", "", ""
         return agent_name, project, color
 
@@ -2489,6 +2495,16 @@ class BskBrowserPlugin(Star):
             return "image/webp"
         return "image/png"
 
+    @staticmethod
+    def _read_shot_bytes_sync(shot_path: Path) -> bytes | None:
+        """在工作线程内读取截图字节（避免事件循环同步 stat/read）。"""
+        try:
+            if not shot_path.is_file():
+                return None
+            return shot_path.read_bytes()
+        except OSError:
+            return None
+
     async def _build_screenshot_llm_result(
         self, payload: Any, message: str, *, include_image: bool
     ) -> Any:
@@ -2500,15 +2516,19 @@ class BskBrowserPlugin(Star):
         except Exception:  # noqa: BLE001
             return message
 
-        shot_path = Path(str(getattr(payload, "path", "") or ""))
-        if not shot_path.is_file():
+        raw_path = str(getattr(payload, "path", "") or "").strip()
+        if not raw_path:
             return message
-        try:
-            raw_bytes = await asyncio.to_thread(shot_path.read_bytes)
-        except OSError:
+        raw_bytes = await asyncio.to_thread(self._read_shot_bytes_sync, Path(raw_path))
+        if raw_bytes is None:
             return message
+        if not raw_bytes:
+            return (
+                f"{message}\n"
+                "（截图文件内容为空，未内联多模态图像块；请重新截图或检查页面渲染状态。）"
+            )
         # 避免超大长图把单次请求体积打爆（8 MiB 安全上限，超限时仍保留清晰路径与文字）。
-        if not raw_bytes or len(raw_bytes) > 8 * 1024 * 1024:
+        if len(raw_bytes) > 8 * 1024 * 1024:
             return (
                 f"{message}\n"
                 "（截图文件超过 8 MiB，未内联多模态图像块；可改用视口截图或元素 ref 截图直接看图。）"

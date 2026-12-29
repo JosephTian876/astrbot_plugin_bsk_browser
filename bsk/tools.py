@@ -1627,10 +1627,6 @@ def _validate_session(ctx: _Ctx) -> dict:
             ctx.fail(
                 f"{ctx.where()} 的 controller_color 必须是 #RRGGBB 格式（例如 #2563eb），收到的是 {controller_color!r}。"
             )
-        if (project or controller_color) and not agent_name:
-            ctx.fail(
-                f"{ctx.where()} 的 project / controller_color 必须配合 agent_name 一起传入。"
-            )
         ctx.check_known()
         out: dict[str, Any] = {
             "url": url,
@@ -1652,10 +1648,21 @@ def _validate_session(ctx: _Ctx) -> dict:
         return out
 
     if action == "stop":
-        for key in ("url", "device", "width", "height", "no_focus", "browser"):
+        for key in (
+            "url",
+            "device",
+            "width",
+            "height",
+            "no_focus",
+            "focus",
+            "browser",
+            "agent_name",
+            "project",
+            "controller_color",
+        ):
             if ctx.given(key):
                 ctx.fail(
-                    f"{ctx.where()} 不接受参数 {key}：它只对 start 有意义。"
+                    f"{ctx.where()} 不接受参数 {key}：它只对 start / open 有意义。"
                     "要停止会话只需要 session。"
                 )
         if ctx.given("tab_id"):
@@ -1716,10 +1723,6 @@ def _validate_session(ctx: _Ctx) -> dict:
         if controller_color and not _HEX_COLOR_RE.match(controller_color):
             ctx.fail(
                 f"{ctx.where()} 的 controller_color 必须是 #RRGGBB 格式（例如 #2563eb），收到的是 {controller_color!r}。"
-            )
-        if (project or controller_color) and not agent_name:
-            ctx.fail(
-                f"{ctx.where()} 的 project / controller_color 必须配合 agent_name 一起传入。"
             )
         ctx.check_known()
         out = {

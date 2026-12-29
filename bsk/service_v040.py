@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from .cooperation import extract_sync_observation
+from .daemon import parse_semver
 from .errors import BskError
 from .pages import parse_observation
 from .sandbox import (
@@ -31,7 +32,7 @@ from .sandbox import (
     prepare_diagnostics_path,
     prepare_download_path,
     prepare_observation_path,
-    prepare_recipe_path,
+    prepare_recipe_staging_path,
     prepare_trace_dir,
     prepare_video_path,
     resolve_observation_file,
@@ -49,6 +50,14 @@ TIMEOUT_ENHANCE = 120.0
 TIMEOUT_DIAGNOSTICS = 30.0
 _CSV_PREVIEW_MAX_LINES = 20
 _CSV_PREVIEW_MAX_CHARS = 2000
+
+
+def _unlink_quietly(path: Path) -> None:
+    """删除临时暂存文件（忽略不存在或权限错误，供 asyncio.to_thread 调用）。"""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _json_compact(value: Any) -> str:
@@ -331,27 +340,31 @@ class _V040ServiceMixin:
             self.sessions.has_live_session(target_key)
         )
         open_with_session_fn = getattr(self.sessions, "open_with_session", None)
+        cached_ver = parse_semver(getattr(self, "_cached_cli_version", None))
+        cold_version_ok = cached_ver is None or cached_ver >= (0, 7, 0)
+        allow_cold = cold_version_ok and not badge_args
 
         session = None
         data: dict[str, Any] = {}
 
-        # 快速单子进程路径：已有会话，或冷启动且无需 session start 专属徽章参数。
-        if callable(open_with_session_fn) and (has_live or not badge_args):
-            fast_flags = list(open_flags)
-            if not has_live:
-                if width is not None and height is not None:
-                    fast_flags += ["--width", str(int(width)), "--height", str(int(height))]
-                if incognito:
-                    fast_flags.append("--incognito")
+        # 快速单子进程路径：已有会话，或冷启动且版本 >= 0.7.0 且无需 session start 专属徽章参数。
+        if callable(open_with_session_fn) and (has_live or allow_cold):
+            cold_flags: list[str] = []
+            if width is not None and height is not None:
+                cold_flags += ["--width", str(int(width)), "--height", str(int(height))]
+            if incognito:
+                cold_flags.append("--incognito")
             session, fast_result = await open_with_session_fn(
                 target_key,
                 url,
-                open_args=fast_flags,
+                open_args=open_flags,
+                cold_args=cold_flags,
                 browser=browser,
                 focus=focus,
+                allow_cold_start=allow_cold,
                 timeout=open_timeout,
             )
-            if session is not None:
+            if session is not None and fast_result is not None:
                 data = fast_result.data if isinstance(fast_result.data, dict) else {}
                 self._owned()[target_key] = session.session_id
                 self._current_key_slot()[0] = target_key
@@ -556,11 +569,28 @@ class _V040ServiceMixin:
             saved_path = str(jailed)
             args += ["--save-full", saved_path]
 
+        plan_steps_ms = 0
+        for st in steps:
+            if isinstance(st, dict) and st.get("timeout_ms") is not None:
+                try:
+                    plan_steps_ms += max(0, int(st["timeout_ms"]))
+                except (TypeError, ValueError):
+                    pass
+        plan_wait_ms = 0
+        if wait_timeout_ms is not None:
+            try:
+                plan_wait_ms = max(0, int(wait_timeout_ms))
+            except (TypeError, ValueError):
+                plan_wait_ms = 0
+        plan_timeout = self._timeout(
+            max(TIMEOUT_PLAN, (plan_steps_ms + plan_wait_ms) / 1000.0 + 10.0)
+        )
+
         try:
             result = await self.sessions.execute(
                 session_key,
                 lambda sid: self._with_tab_id(args, tab_id) + ["--session", sid, "--json"],
-                timeout=self._timeout(TIMEOUT_PLAN),
+                timeout=plan_timeout,
                 allow_uncertain=False,
             )
         except BskError as exc:
@@ -695,11 +725,27 @@ class _V040ServiceMixin:
             saved_path = str(jailed)
             args += ["--save-full", saved_path]
 
+        action_ms = 0
+        if isinstance(params, dict) and params.get("timeout_ms") is not None:
+            try:
+                action_ms = max(0, int(params["timeout_ms"]))
+            except (TypeError, ValueError):
+                action_ms = 0
+        wait_ms = 0
+        if wait_timeout_ms is not None:
+            try:
+                wait_ms = max(0, int(wait_timeout_ms))
+            except (TypeError, ValueError):
+                wait_ms = 0
+        step_timeout = self._timeout(
+            max(45.0, (action_ms + wait_ms) / 1000.0 + 10.0)
+        )
+
         try:
             result = await self.sessions.execute(
                 session_key,
                 lambda sid: self._with_tab_id(args, tab_id) + ["--session", sid, "--json"],
-                timeout=self._timeout(45.0),
+                timeout=step_timeout,
                 allow_uncertain=False,
             )
         except BskError as exc:
@@ -1461,6 +1507,7 @@ class _V040ServiceMixin:
         if recipe_action == "save":
             data_dir = getattr(self.settings, "data_dir", "") or ""
             staged_path: Path | None = None
+            doc_name = ""
             if recipe_doc is not None:
                 parsed_doc: Any = recipe_doc
                 if isinstance(parsed_doc, str):
@@ -1478,18 +1525,20 @@ class _V040ServiceMixin:
                         friendly="保存配方时 recipe 必须是非空 JSON 对象。",
                         code="invalid_params",
                     )
-                hint_name = (
-                    name.strip()
-                    or str(parsed_doc.get("name") or "").strip()
-                    or f"recipe-{int(time.time() * 1000)}"
-                )
-                staged_path = prepare_recipe_path(
-                    f"{hint_name}.json",
+                doc_to_save = dict(parsed_doc)
+                clean_explicit_name = name.strip()
+                doc_name = str(doc_to_save.get("name") or "").strip()
+                if not doc_name and clean_explicit_name:
+                    doc_to_save["name"] = clean_explicit_name
+                    doc_name = clean_explicit_name
+                hint_name = doc_name or clean_explicit_name or f"recipe-{int(time.time() * 1000)}"
+                staged_path = prepare_recipe_staging_path(
+                    hint_name,
                     ext=".json",
                     data_dir=data_dir,
                     logger=self._logger,
                 )
-                payload_text = json.dumps(parsed_doc, ensure_ascii=False, indent=2)
+                payload_text = json.dumps(doc_to_save, ensure_ascii=False, indent=2)
                 await asyncio.to_thread(staged_path.write_text, payload_text, encoding="utf-8")
                 target_file = staged_path
             elif file_ref:
@@ -1503,13 +1552,22 @@ class _V040ServiceMixin:
                     code="invalid_params",
                 )
 
-            res = await self.runner.run_or_raise(
-                ["recipe", "save", "--file", str(target_file), "--json"],
-                timeout=self._timeout(30.0),
-            )
+            try:
+                res = await self.runner.run_or_raise(
+                    ["recipe", "save", "--file", str(target_file), "--json"],
+                    timeout=self._timeout(30.0),
+                )
+            finally:
+                if staged_path is not None:
+                    await asyncio.to_thread(_unlink_quietly, staged_path)
+
+            res_name = ""
+            if isinstance(res.data, dict):
+                res_name = str(res.data.get("name") or "").strip()
+            resolved_name = res_name or doc_name or name.strip() or target_file.stem
             return {
                 "action": recipe_action,
-                "name": name or target_file.stem,
+                "name": resolved_name,
                 "file": str(target_file),
                 "data": res.data,
             }

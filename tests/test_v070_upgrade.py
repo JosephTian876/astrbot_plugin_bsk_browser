@@ -31,7 +31,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from bsk import daemon, errors, pages, runner, sandbox, tools  # noqa: E402
+from bsk import cooperation, daemon, errors, pages, runner, sandbox, tools  # noqa: E402
 from bsk.config import parse_settings  # noqa: E402
 from bsk.models import BskResult  # noqa: E402
 from bsk.service import BskService, ShotPayload  # noqa: E402
@@ -369,24 +369,65 @@ class TestInteractSyncAfterAndRecipeSave(unittest.IsolatedAsyncioTestCase):
                 data_dir=str(data_dir),
             )
             fake = _RecordingRunner()
-            fake.handlers[("recipe", "save")] = lambda call: {
-                "saved": True,
-                "name": "daily_checkin",
-                "revision": 2,
-                "file_arg": call[call.index("--file") + 1],
-            }
+            # 1. 准备用户手工保存的同名配方，验证 recipe_doc 暂存落到 .staging 且绝不覆写用户文件
+            user_recipe = data_dir / sandbox.RECIPE_DIR_NAME / "daily_checkin.json"
+            user_recipe.parent.mkdir(parents=True, exist_ok=True)
+            user_recipe.write_text('{"name":"user_original"}', encoding="utf-8")
+
+            seen_staging_exists: list[bool] = []
+
+            def _handle_save(call: list[str]) -> dict:
+                file_path = Path(call[call.index("--file") + 1])
+                seen_staging_exists.append(file_path.is_file())
+                return {
+                    "saved": True,
+                    "name": "daily_checkin",
+                    "revision": 2,
+                    "file_arg": str(file_path),
+                }
+
+            fake.handlers[("recipe", "save")] = _handle_save
             svc = BskService(settings, runner=fake)
 
-            # 1. 通过 recipe JSON 对象直接保存，文件严格落在 <data_dir>/recipes/
+            # 通过 recipe JSON 对象直接保存：暂存严格落在 <data_dir>/recipes/.staging/，成功后自动清理
             res = await svc.recipe(
                 "k1",
                 "save",
+                name="daily_checkin.json",
                 recipe_doc={"name": "daily_checkin", "version": 1, "steps": []},
             )
             staged = Path(res["file"]).resolve()
-            self.assertTrue(staged.is_relative_to((data_dir / sandbox.RECIPE_DIR_NAME).resolve()))
-            self.assertTrue(staged.is_file())
+            self.assertTrue(staged.is_relative_to((data_dir / sandbox.RECIPE_DIR_NAME / ".staging").resolve()))
+            self.assertFalse(staged.name.endswith(".json.json"))
+            self.assertEqual(seen_staging_exists, [True])
+            self.assertFalse(staged.exists())
+            self.assertEqual(user_recipe.read_text(encoding="utf-8"), '{"name":"user_original"}')
+            self.assertEqual(res["name"], "daily_checkin")
             self.assertEqual(res["data"]["revision"], 2)
+
+            # name="foo" 与 doc["name"]="bar" 冲突时以实际保存名 bar 为准；失败时同样自动清理临时文件
+            def _handle_save_bar(call: list[str]) -> dict:
+                return {"saved": True, "name": "bar", "revision": 1}
+
+            fake.handlers[("recipe", "save")] = _handle_save_bar
+            res_bar = await svc.recipe(
+                "k1",
+                "save",
+                name="foo",
+                recipe_doc={"name": "bar", "steps": []},
+            )
+            self.assertEqual(res_bar["name"], "bar")
+            self.assertFalse(Path(res_bar["file"]).exists())
+
+            fake.handlers[("recipe", "save")] = lambda _call: BskResult(
+                ok=False,
+                exit_code=2,
+                data={"code": "invalid_params", "message": "bad recipe"},
+            )
+            with self.assertRaises(errors.BskError):
+                await svc.recipe("k1", "save", recipe_doc={"name": "broken", "steps": []})
+            leftover = list((data_dir / sandbox.RECIPE_DIR_NAME / ".staging").glob("*"))
+            self.assertEqual(leftover, [])
 
             # 2. 通过 file 尝试路径穿越必须被沙箱拒绝
             with self.assertRaises(errors.BskError) as err:
@@ -417,11 +458,14 @@ class TestFastOpenAndObservationValidAndWindowsSelfHeal(unittest.IsolatedAsyncio
             }
             svc = BskService(settings, runner=fake)
 
-            # 冷启动 open：仅发起 1 条 bsk open 子进程（零 session start / prepare / claim）
+            # 冷启动 open：仅发起 1 条带进程+槽位唯一 --scope 的 bsk open 子进程
             opened = await svc.open_url("k_fast", "https://example.com")
             self.assertEqual(opened["session_id"], "fast")
             self.assertEqual(len(fake.calls), 1)
             self.assertEqual(fake.calls[0][0], "open")
+            self.assertIn("--scope", fake.calls[0])
+            scope_val = fake.calls[0][fake.calls[0].index("--scope") + 1]
+            self.assertTrue(scope_val.startswith(f"astrbot-{os.getpid()}-"))
             self.assertIn("--no-focus", fake.calls[0])
             self.assertIn("--browser", fake.calls[0])
             # 协作凭证已直接从 open 回执缓存
@@ -432,6 +476,7 @@ class TestFastOpenAndObservationValidAndWindowsSelfHeal(unittest.IsolatedAsyncio
             self.assertEqual(len(fake.calls), 2)
             self.assertIn("--session", fake.calls[1])
             self.assertIn("fast", fake.calls[1])
+            self.assertNotIn("--scope", fake.calls[1])
 
     async def test_pr944_observation_valid_preserved_and_invalidated_accurately(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -686,6 +731,331 @@ class TestMultimodalScreenshotAndCepRoleBadge(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(start_call[start_call.index("--controller-color") + 1], "#3b82f6")
             finally:
                 await plugin.terminate()
+
+
+class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
+    """Wave 3 盲审 P0/P1/P2/P3 根治回归测试。"""
+
+    async def test_p0_multi_session_cold_open_uses_distinct_scopes_and_blocks_sid_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = parse_settings({"browser_instance_id": "b1", "max_sessions": 4}, data_dir=tmp)
+            fake = _RecordingRunner()
+            sid_seq = iter(["sidA", "sidB", "sidA"])
+
+            fake.handlers[("open",)] = lambda _call: {
+                "session_id": next(sid_seq),
+                "browser_instance_id": "b1",
+                "final_url": "https://example.com/",
+            }
+            svc = BskService(settings, runner=fake)
+
+            r_a = await svc.open_url("umo_A", "https://example.com/a")
+            r_b = await svc.open_url("umo_B", "https://example.com/b")
+            self.assertEqual(r_a["session_id"], "sidA")
+            self.assertEqual(r_b["session_id"], "sidB")
+
+            open_calls = [c for c in fake.calls if c[0] == "open"]
+            scope_a = open_calls[0][open_calls[0].index("--scope") + 1]
+            scope_b = open_calls[1][open_calls[1].index("--scope") + 1]
+            self.assertNotEqual(scope_a, scope_b)
+
+            # 若异常 daemon 为 umo_C 返回已被 umo_A 占用的 sidA，必须拒绝且不污染 umo_A
+            with self.assertRaises(errors.BskProtocolError) as err:
+                await svc.open_url("umo_C", "https://example.com/c")
+            self.assertEqual(err.exception.code, "session_scope_collision")
+            self.assertEqual(svc.sessions._entries["umo_A"].session.session_id, "sidA")
+            await svc.shutdown()
+
+    async def test_p1_hot_open_uncertain_busy_coop_journal_and_badge_rebuild(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = parse_settings(
+                {"browser_instance_id": "b1", "controller_name": "和纱 · AstrBot"},
+                data_dir=tmp,
+            )
+            fake = _RecordingRunner()
+            open_calls = {"n": 0}
+
+            def _open_handler(call: list[str]):
+                open_calls["n"] += 1
+                n = open_calls["n"]
+                if n == 1:
+                    return {"final_url": "https://example.com/1", "context_id": "ctx_1", "control_policy": "target"}
+                if n == 2:
+                    # 热路径遇到 session_busy -> 必须重试一次并成功
+                    return BskResult(ok=False, exit_code=1, data={"code": "session_busy", "message": "busy"})
+                if n == 3:
+                    return {"final_url": "https://example.com/2", "context_id": "ctx_2", "control_policy": "target"}
+                if n == 4:
+                    # 热路径遇到 user_aborted -> 必须清空 coop_receipts
+                    return BskResult(ok=False, exit_code=1, data={"code": "user_aborted", "message": "stopped"})
+                if n == 5:
+                    # 热路径遇到 session_gone -> 必须删旧 journal 并回退 acquire(含徽章/尺寸/无痕)
+                    return BskResult(ok=False, exit_code=1, data={"code": "not_found", "message": "session gone"})
+                if n == 6:
+                    return {"final_url": "https://example.com/rebuilt", "context_id": "ctx_3", "control_policy": "target"}
+                # 热路径遇到 outcome_unknown -> 必须标 uncertain
+                return BskResult(
+                    ok=False,
+                    exit_code=3,
+                    data={"code": "timeout", "message": "lost", "data": {"effect_state": "unknown"}},
+                )
+
+            start_sids = iter(["s001", "s002"])
+            fake.handlers[("session", "start")] = lambda _c: {
+                "session_id": next(start_sids),
+                "browser_instance_id": "b1",
+                "agent_window_id": 10,
+            }
+            fake.handlers[("open",)] = _open_handler
+
+            svc = BskService(settings, runner=fake)
+            # 1. 首次因带 controller_name 走 session start + open
+            await svc.open_url("k_hot", "https://example.com/1")
+            self.assertIn("s001", {e.session_id for e in svc.journal.load()})
+
+            # 2. 热路径 session_busy 重试一次成功
+            r2 = await svc.open_url("k_hot", "https://example.com/2")
+            self.assertEqual(r2["url"], "https://example.com/2")
+
+            # 3. 热路径 user_aborted 清空协作凭证
+            self.assertTrue(svc.sessions.has_valid_coop_context("k_hot", None))
+            with self.assertRaises(errors.BskError):
+                await svc.open_url("k_hot", "https://example.com/abort")
+            self.assertFalse(svc.sessions.has_valid_coop_context("k_hot", None))
+
+            # 4. 热路径 session_gone 清旧 journal，且重建保留 --agent-name / --width / --height / --incognito
+            r_rebuilt = await svc.open_url(
+                "k_hot", "https://example.com/rebuilt", width=1024, height=768, incognito=True
+            )
+            self.assertEqual(r_rebuilt["session_id"], "s002")
+            journal_sids = {e.session_id for e in svc.journal.load()}
+            self.assertNotIn("s001", journal_sids)
+            self.assertIn("s002", journal_sids)
+            start_calls = [c for c in fake.calls if c[:2] == ["session", "start"]]
+            self.assertEqual(len(start_calls), 2)
+            self.assertIn("--agent-name", start_calls[1])
+            self.assertIn("--width", start_calls[1])
+            self.assertIn("--incognito", start_calls[1])
+
+            # 5. 热路径 outcome_unknown 必须标 uncertain 并阻断后续写操作
+            with self.assertRaises(errors.BskOutcomeUnknown):
+                await svc.open_url("k_hot", "https://example.com/unknown")
+            self.assertTrue(svc.sessions._entries["k_hot"].session.uncertain)
+            with self.assertRaises(errors.BskOutcomeUnknown):
+                await svc.open_url("k_hot", "https://example.com/blocked")
+            await svc.shutdown()
+
+    async def test_p1_cold_open_with_nav_payload_but_missing_sid_never_double_opens(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = parse_settings({"browser_instance_id": "b1"}, data_dir=tmp)
+            fake = _RecordingRunner()
+            fake.handlers[("open",)] = lambda _c: {
+                "final_url": "https://example.com/paid",
+                "tab_id": 7,
+            }
+            svc = BskService(settings, runner=fake)
+            with self.assertRaises(errors.BskProtocolError):
+                await svc.open_url("k_nodup", "https://example.com/paid")
+            open_calls = [c for c in fake.calls if c[0] == "open"]
+            self.assertEqual(len(open_calls), 1)
+
+    async def test_p1_step_and_plan_strict_actions_attach_observation(self) -> None:
+        # 单元分类校验
+        self.assertEqual(
+            cooperation.classify_command_coop(
+                ["step", "--action", "press", "--params", '{"key":"Enter"}']
+            ),
+            cooperation.COOP_MODE_STRICT,
+        )
+        self.assertEqual(
+            cooperation.classify_command_coop(
+                ["step", "--action", "press", "--params", '{"ref":"e1","key":"Enter"}']
+            ),
+            cooperation.COOP_MODE_TARGETED,
+        )
+        self.assertEqual(
+            cooperation.classify_command_coop(
+                ["step", "--action", "wheel", "--params", '{"delta_y":300}']
+            ),
+            cooperation.COOP_MODE_STRICT,
+        )
+        self.assertEqual(
+            cooperation.classify_command_coop(
+                ["step", "--action", "click", "--params", '{"capture_id":"c1","image_x":5,"image_y":8}']
+            ),
+            cooperation.COOP_MODE_STRICT,
+        )
+        self.assertEqual(
+            cooperation.classify_command_coop(
+                ["step", "--action", "drag", "--params", '{"source":{"ref":"e1"},"delta":{"x":10,"y":0}}'],
+                relaxed_unshared=False,
+            ),
+            cooperation.COOP_MODE_STRICT,
+        )
+        self.assertEqual(
+            cooperation.classify_command_coop(
+                ["step", "--action", "drag", "--params", '{"source":{"ref":"e1"},"delta":{"x":10,"y":0}}'],
+                relaxed_unshared=True,
+            ),
+            cooperation.COOP_MODE_TARGETED,
+        )
+        self.assertEqual(
+            cooperation.classify_command_coop(
+                ["plan", "--steps", '[{"action":"press","key":"Enter"}]']
+            ),
+            cooperation.COOP_MODE_STRICT,
+        )
+
+        # 端到端 bsk_interact(press 无目标, sync_after=True) 必须附带顶层 --observation
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = parse_settings({"browser_instance_id": "b1"}, data_dir=tmp)
+            fake = _RecordingRunner()
+            fake.handlers[("step",)] = lambda _c: {
+                "ok": True,
+                "post": {"url": "https://example.com/", "context_id": "ctx_71", "observation": {"text": "@vom 2\nL1 page"}},
+            }
+            svc = BskService(settings, runner=fake)
+            await svc.start_session(key="k_obs")
+            await svc.interact("k_obs", "press", press_key="Enter", sync_after=True)
+            step_call = next(c for c in fake.calls if c[0] == "step")
+            self.assertIn("--observation", step_call)
+            self.assertEqual(step_call[step_call.index("--observation") + 1], "obs_70")
+            await svc.shutdown()
+
+    async def test_p1_daemon_stop_lock_race_and_ready_timeout_returns_false(self) -> None:
+        import asyncio as _asyncio
+
+        class _FakeProc:
+            def __init__(self, pid: int = 8888) -> None:
+                self.pid = pid
+                self.returncode: int | None = None
+                self.stdin = SimpleNamespace(is_closing=lambda: False, close=lambda: None)
+                self.terminated = False
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self.returncode = 0
+
+            def kill(self) -> None:
+                self.terminated = True
+                self.returncode = -9
+
+            async def wait(self) -> int:
+                return self.returncode if self.returncode is not None else 0
+
+        # 1. 就绪超时必须清理子进程并返回 False，recover_from_breakaway 不得误置 self_healed=True
+        fake = _RecordingRunner()
+        fake.handlers[("status",)] = lambda _c: BskResult(ok=False, exit_code=2, data={})
+        sup = daemon.DaemonSupervisor(fake)
+        proc1 = _FakeProc(pid=8801)
+        with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=proc1)):
+            ok = await sup.recover_from_breakaway(ready_timeout=0.5)
+        self.assertFalse(ok)
+        self.assertFalse(sup.self_healed)
+        self.assertFalse(sup.owns_process)
+        self.assertTrue(proc1.terminated)
+
+        # 2. 并发 stop() 发生在轮询期间不得抛 AttributeError，且优雅终止子进程
+        sup2 = daemon.DaemonSupervisor(fake)
+        proc2 = _FakeProc(pid=8802)
+        with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=proc2)):
+            start_task = _asyncio.create_task(sup2.ensure_started(ready_timeout=3.0))
+            await _asyncio.sleep(0.05)
+            await sup2.stop()
+            started = await start_task
+        self.assertFalse(started)
+        self.assertFalse(sup2.owns_process)
+        self.assertTrue(proc2.terminated)
+
+    async def test_p2_run_step_dynamic_timeout_tail_hint_and_upload_download_reject_sync_after(self) -> None:
+        # 1. run_step 动态超时计入 timeout_ms + wait_timeout_ms
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = parse_settings(
+                {"browser_instance_id": "b1", "command_timeout_sec": 30.0},
+                data_dir=tmp,
+            )
+            seen_timeouts: list[float] = []
+            fake = _RecordingRunner()
+            orig_run = fake.run
+
+            async def _capture_run(args, *, timeout=None, expect_json=True, extra_env=None):
+                if args and args[0] == "step" and timeout is not None:
+                    seen_timeouts.append(float(timeout))
+                return await orig_run(args, timeout=timeout, expect_json=expect_json, extra_env=extra_env)
+
+            fake.run = _capture_run  # type: ignore[method-assign]
+            fake.handlers[("step",)] = lambda _c: {"ok": True, "post": {"url": "https://example.com"}}
+            svc = BskService(settings, runner=fake)
+            await svc.start_session(key="k_t")
+            await svc.run_step(
+                "k_t",
+                step_action="click",
+                params={"ref": "e1", "timeout_ms": 30000},
+                until_visible="#ok",
+                wait_timeout_ms=25000,
+            )
+            self.assertTrue(seen_timeouts and seen_timeouts[0] >= 65.0)
+
+            # 2. upload / download 在服务层同样拒绝 sync_after
+            for act in ("upload", "download"):
+                with self.assertRaises(errors.BskError) as err:
+                    await svc.interact("k_t", act, sync_after=True, target="@e1")
+                self.assertEqual(err.exception.code, "invalid_params")
+            await svc.shutdown()
+
+        # 3. render_native_vom 截断保留尾部恢复提示行且严格不超 max_chars
+        lines = [
+            '[state tab=1 url="https://example.com"]',
+            "@vom 2",
+            *[f'  @e{i} button "按钮项目编号 {i:03d}"' for i in range(1, 80)],
+            "[hint: run `bsk sync --find <kw>` to filter]",
+        ]
+        raw = "\n".join(lines)
+        clipped = pages.render_native_vom(raw, max_chars=400)
+        self.assertLessEqual(len(clipped), 400)
+        self.assertIn(pages.TRUNCATION_NOTE, clipped)
+        self.assertIn("[hint: run `bsk sync --find <kw>` to filter]", clipped)
+
+    async def test_p3_empty_screenshot_not_reported_over_8mib_and_stop_rejects_new_params(self) -> None:
+        # 1. stop 拒绝 focus / agent_name / project / controller_color
+        for bad_kw in (
+            {"focus": True},
+            {"agent_name": "bot"},
+            {"project": "p"},
+            {"controller_color": "#2563eb"},
+        ):
+            with self.assertRaises(tools.BskToolError):
+                tools.validate("bsk_session", tools.normalize_args({"action": "stop", **bad_kw}))
+
+        # 2. 空截图文件不得误报"超过 8 MiB"；仅传 controller_color 时可复用配置中的 controller_name
+        with tempfile.TemporaryDirectory() as tmp, _load_main_isolated() as (main_mod, _registry):
+            empty_shot = Path(tmp) / "empty.png"
+            empty_shot.write_bytes(b"")
+            ctx = SimpleNamespace(get_config=lambda: {})
+            plugin = main_mod.BskBrowserPlugin(
+                ctx,
+                config={
+                    "idle_release_sec": 0,
+                    "controller_name": "已配助手",
+                    "journal_path": str(Path(tmp) / "sessions.json"),
+                    "screenshot_dir": tmp,
+                },
+            )
+            payload = ShotPayload(
+                path=str(empty_shot), width=0, height=0, byte_size=0, for_llm="截图完成"
+            )
+            out = await plugin._build_screenshot_llm_result(payload, "截图完成", include_image=True)
+            self.assertIsInstance(out, str)
+            self.assertNotIn("超过 8 MiB", out)
+            self.assertIn("为空", out)
+
+            validated = tools.validate(
+                "bsk_session",
+                tools.normalize_args({"action": "start", "controller_color": "#112233"}),
+            )
+            name, _proj, color = await plugin._resolve_controller_badge(validated)
+            self.assertEqual(name, "已配助手")
+            self.assertEqual(color, "#112233")
 
 
 if __name__ == "__main__":

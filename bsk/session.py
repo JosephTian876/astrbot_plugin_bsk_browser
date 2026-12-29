@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
 import os
 import re
@@ -693,6 +694,8 @@ class SessionManager:
         self._request_protocol: bool | None = None
         # bsk 0.4.x / 0.5.0 协作控制协议能力探测结果（每进程只探一次；None = 尚未探）。
         self._coop_capability: CooperationCapability | None = None
+        # bsk >= 0.7.x 冷启动单条 ``bsk open --scope ...`` 能力缓存（None = 未观测到不支持）。
+        self._cold_open_supported: bool | None = None
 
         self._entries: dict[str, _Entry] = {}
         self._registry_lock = asyncio.Lock()
@@ -756,29 +759,75 @@ class SessionManager:
         entry = self._entries.get(key)
         return entry is not None and not entry.closed and entry.session.is_valid()
 
+    @staticmethod
+    def _new_open_scope(key: str) -> str:
+        """为冷启动 ``bsk open`` 生成进程+槽位+随机唯一隔离的 ``--scope``，严禁回落宿主机默认作用域。"""
+        key_hash = hashlib.sha256(str(key).encode("utf-8")).hexdigest()[:12]
+        return f"astrbot-{os.getpid()}-{key_hash}-{uuid.uuid4().hex[:8]}"
+
+    def _is_session_id_owned_by_other(
+        self, session_id: str, *, exclude_entry: _Entry
+    ) -> bool:
+        """校验 ``session_id`` 是否已被当前管理器中其他存活槽位占用，防极端复用碰撞串话。"""
+        if not session_id:
+            return False
+        return any(
+            other is not exclude_entry
+            and not other.closed
+            and other.session.session_id == session_id
+            for other in self._entries.values()
+        )
+
+    @staticmethod
+    def _is_cold_open_unsupported_error(exc: BskError) -> bool:
+        """判断冷启动 ``bsk open --scope`` 是否在未导航前就因旧版 CLI 不支持参数而被拒绝。"""
+        if isinstance(exc, (BskOutcomeUnknown, BskSessionGone, BskSessionBusy)):
+            return False
+        if exc.reason in OUTCOME_UNKNOWN_REASONS:
+            return False
+        data = exc.data if isinstance(exc.data, dict) else {}
+        if data.get("session_id") or data.get("final_url") or data.get("url") or data.get("observation"):
+            return False
+        if exc.code == CODE_UNSUPPORTED or exc.reason == "unsupported_feature":
+            return True
+        combined = f"{exc.message}\n{exc.stderr}".lower()
+        return (
+            "unexpected argument '--scope'" in combined
+            or "found argument '--scope'" in combined
+            or ("--session" in combined and "required" in combined)
+            or "unrecognized subcommand 'open'" in combined
+        )
+
     async def open_with_session(
         self,
         key: str,
         url: str,
         *,
         open_args: Sequence[str] = (),
+        cold_args: Sequence[str] = (),
         browser: str = "",
         focus: bool = False,
+        allow_cold_start: bool = True,
         timeout: float | None = None,
-    ) -> tuple[BskSession | None, BskResult]:
+    ) -> tuple[BskSession | None, BskResult | None]:
         """单次子进程优化入口：合并冷启动建会 + 导航 + 紧凑同步（``bsk open``）。
 
-        - 若 ``key`` 已有存活会话：直接执行 ``bsk open <url> --session <sid> ...``（1 次子进程）；
-        - 若 ``key`` 尚无会话：直接以单条 ``bsk open <url> ... --json`` 一步建会并打开网页，
-          将返回的 ``session_id`` 写入槽位、落盘 journal 并缓存协作凭证（减少 60%–80% 子进程开销）；
-        - 若底层 bsk（旧版或极简测试替身）未在 ``open`` 回执中返回 ``session_id``，
-          返回 ``(None, result)`` 由调用方平滑回退到 ``acquire() + open --session``。
+        - 若 ``key`` 已有存活会话：直接执行 ``bsk open <url> --session <sid> ...``（1 次子进程），
+          并完整保留与 :meth:`execute` 对齐的 ``BskOutcomeUnknown`` 写保护、``BskSessionBusy`` 重试、
+          协作错误凭证清理与 ``BskSessionGone`` 旧 journal 清理；
+        - 若 ``key`` 尚无会话（且 ``allow_cold_start=True``）：携带进程+槽位唯一隔离的 ``--scope``
+          以单条 ``bsk open <url> --scope <scope> ... --json`` 一步建会并打开网页，校验无跨槽位
+          ``session_id`` 碰撞后写入槽位、落盘 journal 并缓存协作凭证；
+        - 若热会话失活但调用方需要 ``session start`` 专属参数（如控制条徽章）或底层 bsk 不支持冷启动
+          ``open --scope``，返回 ``(None, result_or_none)`` 由调用方平滑回退到 ``acquire() + open --session``；
+          若底层已实际完成导航却缺失 ``session_id``，直接抛出协议错误绝不二次打开同一 URL。
         """
         self._ensure_open()
         effective_timeout = (
             float(timeout) if timeout is not None else self._command_timeout
         )
         extra = [str(item) for item in open_args]
+        cold_extra = [str(item) for item in cold_args]
 
         async with self._locked_entry(key) as entry:
             if entry.session.is_valid():
@@ -786,40 +835,143 @@ class SessionManager:
                     self._counters["uncertain_blocks"] += 1
                     raise self._uncertain_error(entry.session)
                 self._touch(entry)
-                sid = entry.session.session_id
-                argv = ["open", url, *extra, "--session", sid, "--json"]
-                try:
-                    result = await self._runner.run_or_raise(
-                        argv, timeout=effective_timeout
-                    )
-                except BskSessionGone:
-                    if entry.closed:
-                        raise
-                    self._counters["not_found_rebuilds"] += 1
-                    entry.session.session_id = ""
-                else:
-                    self._invalidate_tab_receipt(entry, None)
-                    self._ingest_response_receipt(entry, result.data, requested_tab_id=None)
-                    entry.had_sync = True
-                    entry.bootstrap_blank = False
-                    self._touch(entry)
-                    return entry.session, result
 
-            # 冷启动单次 bsk open：一次子进程完成建会 + 导航 + 稳定观察。
+                for attempt in range(1, MAX_ATTEMPTS + 1):
+                    sid = entry.session.session_id
+                    argv = ["open", url, *extra, "--session", sid, "--json"]
+                    try:
+                        result = await self._runner.run_or_raise(
+                            argv, timeout=effective_timeout
+                        )
+                    except BskOutcomeUnknown as exc:
+                        self._invalidate_tab_receipt(entry, None)
+                        self._mark_uncertain(entry, f"命令结果未知：{exc.message}")
+                        raise
+                    except BskError as exc:
+                        if exc.reason in OUTCOME_UNKNOWN_REASONS:
+                            self._invalidate_tab_receipt(entry, None)
+                            self._mark_uncertain(entry, f"命令结果未知：{exc.message}")
+                            raise
+
+                        if isinstance(exc, BskSessionBusy):
+                            if attempt >= MAX_ATTEMPTS:
+                                raise
+                            self._counters["busy_retries"] += 1
+                            await asyncio.sleep(BUSY_RETRY_DELAY_SEC)
+                            continue
+
+                        if isinstance(exc, BskSessionGone):
+                            if entry.closed:
+                                raise
+                            self._counters["not_found_rebuilds"] += 1
+                            old_sid = entry.session.session_id
+                            entry.session.session_id = ""
+                            self._reset_coop_state(entry)
+                            if old_sid:
+                                self._journal_remove(old_sid)
+                            if not allow_cold_start or self._cold_open_supported is False:
+                                return None, None
+                            break
+
+                        self._handle_coop_error(
+                            entry,
+                            exc,
+                            tab_id=None,
+                            used_receipt=None,
+                            used_bootstrap=False,
+                        )
+                        if isinstance(exc.data, dict) and (
+                            isinstance(exc.data.get("post"), dict)
+                            or isinstance(exc.data.get("sync"), dict)
+                        ):
+                            self._ingest_response_receipt(
+                                entry, exc.data, requested_tab_id=None
+                            )
+                        raise
+                    else:
+                        self._invalidate_tab_receipt(entry, None)
+                        self._ingest_response_receipt(
+                            entry, result.data, requested_tab_id=None
+                        )
+                        entry.had_sync = True
+                        entry.bootstrap_blank = False
+                        self._touch(entry)
+                        return entry.session, result
+
+            if not allow_cold_start or self._cold_open_supported is False:
+                return None, None
+
+            # 冷启动单次 bsk open：强制携带进程+槽位唯一 --scope，杜绝多会话串话与劫持外部默认作用域。
             resolved_browser = (browser or "").strip() or await self._resolve_browser_instance()
-            cold_argv = ["open", url]
+            scope = self._new_open_scope(key)
+            cold_argv = ["open", url, "--scope", scope]
             cold_argv.append("--focus" if focus else "--no-focus")
             if resolved_browser:
                 cold_argv += ["--browser", resolved_browser]
+            if cold_extra:
+                cold_argv += cold_extra
             cold_argv += [*extra, "--json"]
 
-            result = await self._runner.run_or_raise(
-                cold_argv, timeout=max(effective_timeout, self._start_timeout)
-            )
+            try:
+                result = await self._runner.run_or_raise(
+                    cold_argv, timeout=max(effective_timeout, self._start_timeout)
+                )
+            except BskError as exc:
+                # 若失败载荷已携带新建出的 session_id，立即纳管落盘（防孤儿窗口），必要时标 uncertain。
+                if isinstance(exc.data, dict):
+                    partial = BskSession.from_json(exc.data)
+                    if partial.is_valid() and not self._is_session_id_owned_by_other(
+                        partial.session_id, exclude_entry=entry
+                    ):
+                        if not partial.browser_instance_id and resolved_browser:
+                            partial.browser_instance_id = resolved_browser
+                        self._journal_add(partial)
+                        if entry.closed:
+                            with contextlib.suppress(Exception):
+                                await self._stop_session_id(partial.session_id)
+                        else:
+                            _adopt(entry.session, partial)
+                            self._reset_coop_state(entry)
+                            entry.last_used = self._clock()
+                            self._counters["started"] += 1
+                            if isinstance(exc, BskOutcomeUnknown) or (
+                                exc.reason in OUTCOME_UNKNOWN_REASONS
+                            ):
+                                self._invalidate_tab_receipt(entry, None)
+                                self._mark_uncertain(entry, f"命令结果未知：{exc.message}")
+                        raise
+                if self._is_cold_open_unsupported_error(exc):
+                    self._cold_open_supported = False
+                    return None, None
+                raise
+
             data = result.data if isinstance(result.data, dict) else {}
             fresh = BskSession.from_json(data)
             if not fresh.is_valid():
+                # 严防二次打开：若回执已显示发生导航（url/observation/tab_id）却缺失 session_id，
+                # 绝不能回退再去执行一次 open <url>（可能重复提交/扣费并泄漏首次窗口）。
+                if any(
+                    data.get(field)
+                    for field in ("final_url", "url", "observation", "tab_id", "post", "sync")
+                ):
+                    self._cold_open_supported = False
+                    raise BskProtocolError(
+                        "bsk open 已返回页面结果但缺少 session_id，已阻止二次打开以防重复提交",
+                        friendly="浏览器打开网页后未返回会话标识，为避免重复访问已中止重试，请先检查当前浏览器窗口。",
+                        code="bad_session_payload",
+                        exit_code=result.exit_code,
+                    )
                 return None, result
+
+            if self._is_session_id_owned_by_other(
+                fresh.session_id, exclude_entry=entry
+            ):
+                raise BskProtocolError(
+                    f"bsk open 返回了已被其他会话占用的 session_id={fresh.session_id}",
+                    friendly="检测到浏览器会话标识冲突，已拦截以防跨会话串话，请重试本次操作。",
+                    code="session_scope_collision",
+                    exit_code=result.exit_code,
+                )
 
             if not fresh.browser_instance_id and resolved_browser:
                 fresh.browser_instance_id = resolved_browser

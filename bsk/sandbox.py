@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 import re
 import time
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,7 @@ __all__ = [
     "prepare_download_path",
     "prepare_observation_path",
     "prepare_recipe_path",
+    "prepare_recipe_staging_path",
     "prepare_trace_dir",
     "prepare_video_path",
     "resolve_observation_file",
@@ -388,19 +390,53 @@ def prepare_recipe_path(
     data_dir: str = "",
     logger: LoggerLike | None = None,
 ) -> Path:
-    """在 ``<data_dir>/recipes/`` 下生成配方暂存文件路径（专供 ``bsk recipe save --file``）。"""
+    """在 ``<data_dir>/recipes/`` 下生成配方文件路径（防双扩展名与路径穿越）。"""
     base = resolve_data_dir(data_dir, logger)
     recipe_root = (base / RECIPE_DIR_NAME).resolve()
     recipe_root.mkdir(parents=True, exist_ok=True)
     clean_ext = ext if ext.startswith(".") else f".{ext}"
     if clean_ext.lower() not in (".json", ".yaml", ".yml"):
         clean_ext = ".json"
+    raw_name = (name or "").strip()
+    if raw_name and not raw_name.lower().endswith(clean_ext.lower()):
+        raw_name = f"{raw_name}{clean_ext}"
     safe_name = _safe_filename(
-        name or f"recipe-{int(time.time() * 1000)}{clean_ext}",
+        raw_name or f"recipe-{int(time.time() * 1000)}{clean_ext}",
         fallback_prefix="recipe",
         default_ext=clean_ext,
     )
     return _ensure_contained(recipe_root / safe_name, recipe_root, what="配方文件")
+
+
+def prepare_recipe_staging_path(
+    name: str = "",
+    *,
+    ext: str = ".json",
+    data_dir: str = "",
+    logger: LoggerLike | None = None,
+) -> Path:
+    """在 ``<data_dir>/recipes/.staging/`` 下生成唯一临时配方暂存路径（绝不覆写用户同名配方）。"""
+    base = resolve_data_dir(data_dir, logger)
+    recipe_root = (base / RECIPE_DIR_NAME).resolve()
+    staging_root = _ensure_contained(
+        recipe_root / ".staging", recipe_root, what="配方暂存目录"
+    )
+    staging_root.mkdir(parents=True, exist_ok=True)
+    clean_ext = ext if ext.startswith(".") else f".{ext}"
+    if clean_ext.lower() not in (".json", ".yaml", ".yml"):
+        clean_ext = ".json"
+    raw_stem = (name or "").strip()
+    for suffix in (".json", ".yaml", ".yml"):
+        if raw_stem.lower().endswith(suffix):
+            raw_stem = raw_stem[: -len(suffix)]
+            break
+    unique_raw = f"{raw_stem or 'recipe'}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}{clean_ext}"
+    safe_name = _safe_filename(
+        unique_raw,
+        fallback_prefix="recipe",
+        default_ext=clean_ext,
+    )
+    return _ensure_contained(staging_root / safe_name, recipe_root, what="配方暂存文件")
 
 
 def resolve_recipe_file(

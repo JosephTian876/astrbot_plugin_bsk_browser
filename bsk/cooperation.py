@@ -31,6 +31,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -344,6 +345,74 @@ def _positional_args(args: Sequence[str], *, cmd: str) -> list[str]:
     return positionals
 
 
+def _classify_step_action_coop(
+    action: str,
+    params: dict[str, Any] | None,
+    *,
+    relaxed_unshared: bool,
+    in_plan: bool = False,
+) -> str:
+    """判定 ``bsk step`` / ``bsk plan`` 单步动作的协作凭证级别，与直接子命令规则完全对齐。"""
+    act = (action or "").strip().lower().replace("_", "-")
+    p = params if isinstance(params, dict) else {}
+
+    if act == "click":
+        if (
+            p.get("capture_id")
+            or p.get("capture")
+            or p.get("image_x") is not None
+            or p.get("image_y") is not None
+        ):
+            return COOP_MODE_STRICT
+        return COOP_MODE_TARGETED
+
+    if act in ("press", "wheel"):
+        has_dom_target = bool(
+            str(p.get("ref") or "").strip()
+            or str(p.get("selector") or "").strip()
+            or (isinstance(p.get("target"), str) and p["target"].strip())
+        )
+        return COOP_MODE_TARGETED if has_dom_target else COOP_MODE_STRICT
+
+    if act == "drag":
+        has_dest_target = bool(p.get("target") or p.get("to"))
+        has_delta = (
+            p.get("delta") is not None
+            or p.get("dx") is not None
+            or p.get("dy") is not None
+        )
+        if has_delta and not has_dest_target:
+            return COOP_MODE_TARGETED if relaxed_unshared else COOP_MODE_STRICT
+        return COOP_MODE_TARGETED
+
+    if act == "navigate":
+        if relaxed_unshared:
+            return COOP_MODE_TARGETED
+        return COOP_MODE_STRICT if in_plan else COOP_MODE_STRICT_BOOTSTRAP
+
+    if act in _STRICT_COMMANDS:
+        return COOP_MODE_TARGETED if relaxed_unshared else COOP_MODE_STRICT
+
+    return COOP_MODE_TARGETED
+
+
+def _step_params_has_ref(params: dict[str, Any] | None) -> bool:
+    """检查 ``bsk step`` / ``bsk plan`` 参数对象里是否包含快照元素编号 ``@eN`` / ``eN``。"""
+    if not isinstance(params, dict):
+        return False
+    for key in ("ref", "target"):
+        val = params.get(key)
+        if isinstance(val, str) and _REF_TOKEN_RE.match(val.strip()):
+            return True
+    for nested_key in ("source", "target"):
+        nested = params.get(nested_key)
+        if isinstance(nested, dict):
+            ref_val = nested.get("ref")
+            if isinstance(ref_val, str) and _REF_TOKEN_RE.match(ref_val.strip()):
+                return True
+    return False
+
+
 def classify_command_coop(
     args: Sequence[str], *, relaxed_unshared: bool = False
 ) -> str:
@@ -383,7 +452,46 @@ def classify_command_coop(
             return COOP_MODE_TARGETED if relaxed_unshared else COOP_MODE_STRICT
         return COOP_MODE_TARGETED
 
-    if cmd in ("plan", "step"):
+    if cmd == "step":
+        step_action = _flag_value(args, "--action").strip().lower()
+        params_raw = _flag_value(args, "--params").strip()
+        params_obj: dict[str, Any] | None = None
+        if params_raw:
+            try:
+                parsed = json.loads(params_raw)
+                if isinstance(parsed, dict):
+                    params_obj = parsed
+            except ValueError:
+                params_obj = None
+        return _classify_step_action_coop(
+            step_action, params_obj, relaxed_unshared=relaxed_unshared, in_plan=False
+        )
+
+    if cmd == "plan":
+        steps_raw = _flag_value(args, "--steps").strip()
+        if steps_raw:
+            try:
+                steps_obj = json.loads(steps_raw)
+            except ValueError:
+                steps_obj = None
+            if isinstance(steps_obj, list):
+                for item in steps_obj:
+                    if not isinstance(item, dict):
+                        continue
+                    act = str(item.get("action") or "")
+                    step_params = (
+                        item.get("params")
+                        if isinstance(item.get("params"), dict)
+                        else item
+                    )
+                    mode = _classify_step_action_coop(
+                        act,
+                        step_params,
+                        relaxed_unshared=relaxed_unshared,
+                        in_plan=True,
+                    )
+                    if mode in (COOP_MODE_STRICT, COOP_MODE_STRICT_BOOTSTRAP):
+                        return COOP_MODE_STRICT
         return COOP_MODE_TARGETED
 
     if cmd == "click":
@@ -477,6 +585,35 @@ def has_snapshot_ref_target(args: Sequence[str]) -> bool:
     if ref_flag and _REF_TOKEN_RE.match(ref_flag):
         return True
     cmd = str(args[0])
+    if cmd == "step":
+        params_raw = _flag_value(args, "--params").strip()
+        if params_raw:
+            try:
+                parsed = json.loads(params_raw)
+            except ValueError:
+                parsed = None
+            if _step_params_has_ref(parsed):
+                return True
+        return False
+    if cmd == "plan":
+        steps_raw = _flag_value(args, "--steps").strip()
+        if steps_raw:
+            try:
+                steps_obj = json.loads(steps_raw)
+            except ValueError:
+                steps_obj = None
+            if isinstance(steps_obj, list):
+                for item in steps_obj:
+                    if not isinstance(item, dict):
+                        continue
+                    step_params = (
+                        item.get("params")
+                        if isinstance(item.get("params"), dict)
+                        else item
+                    )
+                    if _step_params_has_ref(step_params):
+                        return True
+        return False
     if cmd in _TARGETED_COMMANDS or cmd in ("click", "wheel", "drag"):
         pos = _positional_args(args, cmd=cmd)
         if pos and _REF_TOKEN_RE.match(pos[0].strip()):
