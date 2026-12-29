@@ -396,7 +396,8 @@ class TestInteractSyncAfterAndRecipeSave(unittest.IsolatedAsyncioTestCase):
                 name="daily_checkin.json",
                 recipe_doc={"name": "daily_checkin", "version": 1, "steps": []},
             )
-            staged = Path(res["file"]).resolve()
+            self.assertEqual(res["file"], "")
+            staged = Path(res["staged_file"]).resolve()
             self.assertTrue(staged.is_relative_to((data_dir / sandbox.RECIPE_DIR_NAME / ".staging").resolve()))
             self.assertFalse(staged.name.endswith(".json.json"))
             self.assertEqual(seen_staging_exists, [True])
@@ -417,7 +418,8 @@ class TestInteractSyncAfterAndRecipeSave(unittest.IsolatedAsyncioTestCase):
                 recipe_doc={"name": "bar", "steps": []},
             )
             self.assertEqual(res_bar["name"], "bar")
-            self.assertFalse(Path(res_bar["file"]).exists())
+            self.assertEqual(res_bar["file"], "")
+            self.assertFalse(Path(res_bar["staged_file"]).exists())
 
             fake.handlers[("recipe", "save")] = lambda _call: BskResult(
                 ok=False,
@@ -625,31 +627,37 @@ class TestMultimodalScreenshotAndCepRoleBadge(unittest.IsolatedAsyncioTestCase):
                         for_llm="已生成视口截图，1280x720 像素。",
                     )
                 )
+                sent_to_chat: list[object] = []
+
+                async def _fake_send(msg):
+                    sent_to_chat.append(msg)
+
                 admin = SimpleNamespace(
                     is_admin=lambda: True,
                     get_sender_id=lambda: "u1",
                     get_session_id=lambda: "s1",
                     unified_msg_origin="qq:private:u1",
                     image_result=lambda p: ("QQ_IMG", p),
+                    send=_fake_send,
                 )
 
-                # 1. 视觉模型 + send_to_user=True：同时 QQ 发图 + 直返 CallToolResult(TextContent + ImageContent)
+                # 1. 视觉模型 + send_to_user=True：通过 event.send 发图到 QQ，生成器仅产出 1 个 CallToolResult（不双 yield None）
                 out = [
                     x
                     async for x in plugin.bsk_inspect(
                         admin, action="screenshot", send_to_user=True
                     )
                 ]
-                self.assertEqual(len(out), 2)
-                self.assertEqual(out[0], ("QQ_IMG", str(shot_file)))
+                self.assertEqual(sent_to_chat, [("QQ_IMG", str(shot_file))])
+                self.assertEqual(len(out), 1)
                 from mcp.types import CallToolResult, ImageContent, TextContent
 
-                self.assertIsInstance(out[1], CallToolResult)
-                self.assertEqual(len(out[1].content), 2)
-                self.assertIsInstance(out[1].content[0], TextContent)
-                self.assertIsInstance(out[1].content[1], ImageContent)
-                self.assertEqual(out[1].content[1].mimeType, "image/png")
-                self.assertEqual(base64.b64decode(out[1].content[1].data), _MINIMAL_PNG)
+                self.assertIsInstance(out[0], CallToolResult)
+                self.assertEqual(len(out[0].content), 2)
+                self.assertIsInstance(out[0].content[0], TextContent)
+                self.assertIsInstance(out[0].content[1], ImageContent)
+                self.assertEqual(out[0].content[1].mimeType, "image/png")
+                self.assertEqual(base64.b64decode(out[0].content[1].data), _MINIMAL_PNG)
 
                 # 2. 纯文本模型（modalities=["text"]）自动不塞图像块，返回清晰文本
                 current_prov["p"] = text_provider
@@ -1056,6 +1064,253 @@ class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
             name, _proj, color = await plugin._resolve_controller_badge(validated)
             self.assertEqual(name, "已配助手")
             self.assertEqual(color, "#112233")
+
+    async def test_r2_real_astrbot_executor_screenshot_dual_channel_single_yield(self) -> None:
+        """P1(R2): 经真实 AstrBot FunctionToolExecutor._execute_local 执行 send_to_user=True 必须仅产 1 个 CallToolResult。"""
+        try:
+            from astrbot.core.agent.run_context import ContextWrapper
+            from astrbot.core.agent.tool import FunctionTool
+            from astrbot.core.astr_agent_runtime.context import AstrAgentContext
+            from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
+            from astrbot.core.message.message_event_result import MessageEventResult
+            from astrbot.core.platform.astr_message_event import AstrMessageEvent
+            from astrbot.core.star.context import Context
+            from mcp.types import CallToolResult, ImageContent, TextContent
+        except Exception:
+            self.skipTest("真实 AstrBot 运行时不可用，跳过执行器契约测试")
+
+        with tempfile.TemporaryDirectory() as tmp, _load_main_isolated() as (main_mod, _registry):
+            shot_file = Path(tmp) / "real_exec.png"
+            shot_file.write_bytes(_MINIMAL_PNG)
+
+            vision_provider = SimpleNamespace(provider_config={"modalities": ["text", "image"]})
+
+            class _RealLikeContext(Context):
+                def __init__(self) -> None:
+                    pass
+
+                def get_config(self, *args, **kwargs):
+                    return {}
+
+                def get_using_provider(self, umo: str = ""):
+                    return vision_provider
+
+            ctx = _RealLikeContext()
+            plugin = main_mod.BskBrowserPlugin(
+                ctx,
+                config={
+                    "idle_release_sec": 0,
+                    "journal_path": str(Path(tmp) / "sessions.json"),
+                    "screenshot_dir": tmp,
+                },
+            )
+            plugin.service.recover_orphans = AsyncMock(return_value=0)
+            await plugin.initialize()
+            try:
+                plugin.service.screenshot_ex = AsyncMock(
+                    return_value=ShotPayload(
+                        path=str(shot_file),
+                        width=640,
+                        height=480,
+                        byte_size=len(_MINIMAL_PNG),
+                        for_llm="已生成视口截图，640x480 像素。",
+                    )
+                )
+                sent_messages: list[object] = []
+
+                class _RealLikeEvent(AstrMessageEvent):
+                    unified_msg_origin = "qq:private:u_r2"
+
+                    def __init__(self) -> None:
+                        self._result = None
+
+                    def is_admin(self) -> bool:
+                        return True
+
+                    def get_sender_id(self) -> str:
+                        return "u_r2"
+
+                    def get_session_id(self) -> str:
+                        return "s_r2"
+
+                    async def send(self, message) -> None:
+                        sent_messages.append(message)
+
+                ev = _RealLikeEvent()
+                fn_tool = FunctionTool(
+                    name="bsk_inspect",
+                    description="inspect",
+                    parameters={},
+                    handler=plugin.bsk_inspect,
+                )
+                run_ctx = ContextWrapper(
+                    context=AstrAgentContext(context=ctx, event=ev)
+                )
+                emitted = [
+                    item
+                    async for item in FunctionToolExecutor._execute_local(
+                        fn_tool,
+                        run_ctx,
+                        action="screenshot",
+                        send_to_user=True,
+                    )
+                ]
+                # 绝不能产出 None（否则 ToolLoopAgentRunner 立即进入 AgentState.DONE 并重复写 tool_call_id）
+                self.assertEqual(len(emitted), 1)
+                self.assertIsInstance(emitted[0], CallToolResult)
+                self.assertEqual(len(emitted[0].content), 2)
+                self.assertIsInstance(emitted[0].content[0], TextContent)
+                self.assertIsInstance(emitted[0].content[1], ImageContent)
+                self.assertEqual(len(sent_messages), 1)
+                self.assertIsInstance(sent_messages[0], MessageEventResult)
+                self.assertIsNone(ev.get_result())
+
+                # 同类排查：旧版 bsk_screenshot 也必须遵守同一单一 yield + event.send 契约
+                plugin.service.screenshot = AsyncMock(
+                    return_value=ShotPayload(
+                        path=str(shot_file),
+                        width=640,
+                        height=480,
+                        byte_size=len(_MINIMAL_PNG),
+                        for_llm="已生成旧版视口截图。",
+                    )
+                )
+                legacy_tool = FunctionTool(
+                    name="bsk_screenshot",
+                    description="legacy screenshot",
+                    parameters={},
+                    handler=plugin.bsk_screenshot,
+                )
+                sent_messages.clear()
+                legacy_emitted = [
+                    item
+                    async for item in FunctionToolExecutor._execute_local(
+                        legacy_tool,
+                        run_ctx,
+                        full_page=False,
+                    )
+                ]
+                self.assertEqual(len(legacy_emitted), 1)
+                self.assertIsInstance(legacy_emitted[0], CallToolResult)
+                self.assertEqual(len(sent_messages), 1)
+                self.assertIsInstance(sent_messages[0], MessageEventResult)
+                self.assertIsNone(ev.get_result())
+            finally:
+                await plugin.terminate()
+
+    async def test_r2_cooperation_step_plan_nav_invalidation_top_refs_and_cold_open_recovery(self) -> None:
+        """P2(R2): step/plan 导航失效与顶层 source/from/to ref 检测；冷启动缺 window_id 补查与局部纳管 _owned 同步。"""
+        # 1. step/plan 导航动作触发标签页上下文失效与离空白页标记
+        self.assertTrue(
+            cooperation.command_invalidates_tab_context(
+                ["step", "--action", "navigate", "--params", '{"url":"https://a.com"}']
+            )
+        )
+        self.assertTrue(
+            cooperation.command_leaves_blank_tab(
+                ["step", "--action", "navigate", "--params", '{"url":"https://a.com"}']
+            )
+        )
+        self.assertTrue(
+            cooperation.command_invalidates_tab_context(
+                ["plan", "--steps", '[{"action":"click","ref":"@e1"},{"action":"navigate","url":"https://b.com"}]']
+            )
+        )
+        self.assertFalse(
+            cooperation.command_invalidates_tab_context(
+                ["step", "--action", "click", "--params", '{"ref":"e1"}']
+            )
+        )
+        # 2. 顶层字符串 source / from / to ref 识别
+        self.assertTrue(
+            cooperation.has_snapshot_ref_target(
+                ["plan", "--steps", '[{"action":"drag","source":"@e1","delta":{"x":50,"y":0}}]']
+            )
+        )
+        self.assertTrue(
+            cooperation.has_snapshot_ref_target(
+                ["plan", "--steps", '[{"action":"drag","from":"e2","to":"@e3"}]']
+            )
+        )
+
+        # 3. 冷启动 open 缺 agent_window_id 时自动补查 session list；失败带 partial session_id 时对 list_sessions 可见
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = parse_settings({"browser_instance_id": "b1"}, data_dir=tmp)
+            fake = _RecordingRunner()
+            fake.handlers[("open",)] = lambda _c: {
+                "session_id": "s_nowin",
+                "browser_instance_id": "b1",
+                "final_url": "https://example.com/",
+            }
+            fake.handlers[("session", "list")] = lambda _c: {
+                "sessions": [
+                    {"session_id": "s_nowin", "agent_window_id": 777},
+                    {"session_id": "s_part", "agent_window_id": 888},
+                ]
+            }
+            svc = BskService(settings, runner=fake)
+            await svc.open_url("k_nowin", "https://example.com/")
+            recs = {e.session_id: e for e in svc.journal.load()}
+            self.assertIn("s_nowin", recs)
+            self.assertEqual(recs["s_nowin"].agent_window_id, 777)
+
+            # 冷启动 open 建窗后导航超时但错误载荷带 partial session_id -> 必须进入 _owned 与 list_sessions()
+            fake.handlers[("open",)] = lambda _c: BskResult(
+                ok=False,
+                exit_code=3,
+                data={
+                    "code": "timeout",
+                    "message": "nav timeout",
+                    "session_id": "s_part",
+                    "data": {"effect_state": "unknown"},
+                },
+            )
+            with self.assertRaises(errors.BskOutcomeUnknown):
+                await svc.open_url("k_part", "https://example.com/slow")
+            listed = svc.list_sessions()["sessions"]
+            self.assertTrue(
+                any(item["key"] == "k_part" and item["session_id"] == "s_part" and item["state"] == "active" for item in listed)
+            )
+            recs2 = {e.session_id: e for e in svc.journal.load()}
+            self.assertEqual(recs2["s_part"].agent_window_id, 888)
+            await svc.shutdown()
+
+        # 4. P3(R2): 配置了 controller_name 但留空 controller_color 时仍可读取 CEP 角色主题色
+        with tempfile.TemporaryDirectory() as tmp, _load_main_isolated() as (main_mod, _registry):
+            class _ColorOnlyCep:
+                def capabilities(self):
+                    return {"cep_v2_primitives": ["register_capability_panel", "register_extension"]}
+
+                def register_capability_panel(self, *a, **kw):
+                    return "p"
+
+                def register_extension(self, *a, **kw):
+                    return "e"
+
+                async def get_role_public_identity(self, *, user_id="", **kw):
+                    del kw
+                    return {"ok": True, "display_name": "CEP角色", "theme_color": "#AB12CD"}
+
+            ctx = SimpleNamespace(get_config=lambda: {})
+            plugin = main_mod.BskBrowserPlugin(
+                ctx,
+                config={
+                    "idle_release_sec": 0,
+                    "controller_name": "自定义显示名",
+                    "journal_path": str(Path(tmp) / "sessions.json"),
+                    "screenshot_dir": tmp,
+                },
+            )
+            plugin.service.recover_orphans = AsyncMock(return_value=0)
+            await plugin.initialize()
+            try:
+                plugin.on_companion_cep_ready(_ColorOnlyCep())
+                ev = SimpleNamespace(get_sender_id=lambda: "u1", get_platform_id=lambda: "qq")
+                name, _proj, color = await plugin._resolve_controller_badge({}, ev)
+                self.assertEqual(name, "自定义显示名")
+                self.assertEqual(color, "#ab12cd")
+            finally:
+                await plugin.terminate()
 
 
 if __name__ == "__main__":

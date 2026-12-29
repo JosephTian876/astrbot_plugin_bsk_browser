@@ -391,7 +391,9 @@ def _classify_step_action_coop(
         return COOP_MODE_STRICT if in_plan else COOP_MODE_STRICT_BOOTSTRAP
 
     if act in _STRICT_COMMANDS:
-        return COOP_MODE_TARGETED if relaxed_unshared else COOP_MODE_STRICT
+        if relaxed_unshared and act in _RELAXED_UNSHARED_NAV_COMMANDS:
+            return COOP_MODE_TARGETED
+        return COOP_MODE_STRICT
 
     return COOP_MODE_TARGETED
 
@@ -400,17 +402,46 @@ def _step_params_has_ref(params: dict[str, Any] | None) -> bool:
     """检查 ``bsk step`` / ``bsk plan`` 参数对象里是否包含快照元素编号 ``@eN`` / ``eN``。"""
     if not isinstance(params, dict):
         return False
-    for key in ("ref", "target"):
+    for key in ("ref", "target", "source", "from", "to"):
         val = params.get(key)
         if isinstance(val, str) and _REF_TOKEN_RE.match(val.strip()):
             return True
-    for nested_key in ("source", "target"):
+    for nested_key in ("source", "target", "from", "to"):
         nested = params.get(nested_key)
         if isinstance(nested, dict):
-            ref_val = nested.get("ref")
-            if isinstance(ref_val, str) and _REF_TOKEN_RE.match(ref_val.strip()):
-                return True
+            for inner_key in ("ref", "target"):
+                ref_val = nested.get(inner_key)
+                if isinstance(ref_val, str) and _REF_TOKEN_RE.match(ref_val.strip()):
+                    return True
     return False
+
+
+def _extract_step_or_plan_actions(args: Sequence[str]) -> list[str]:
+    """从 ``bsk step`` 或 ``bsk plan`` 命令行中解析出规范化后的子动作名称列表。"""
+    if not args:
+        return []
+    cmd = str(args[0])
+    if cmd == "step":
+        act = _flag_value(args, "--action").strip().lower().replace("_", "-")
+        return [act] if act else []
+    if cmd == "plan":
+        steps_raw = _flag_value(args, "--steps").strip()
+        if not steps_raw:
+            return []
+        try:
+            steps_obj = json.loads(steps_raw)
+        except ValueError:
+            return []
+        if not isinstance(steps_obj, list):
+            return []
+        out: list[str] = []
+        for item in steps_obj:
+            if isinstance(item, dict):
+                act = str(item.get("action") or "").strip().lower().replace("_", "-")
+                if act:
+                    out.append(act)
+        return out
+    return []
 
 
 def classify_command_coop(
@@ -621,17 +652,30 @@ def has_snapshot_ref_target(args: Sequence[str]) -> bool:
     return False
 
 
-def command_invalidates_tab_context(args: Sequence[str]) -> bool:
-    """该命令成功后是否会替换当前文档，从而使该标签页的旧凭证全部失效。"""
-    if not args:
-        return False
-    return str(args[0]) in (
+_TAB_INVALIDATING_COMMANDS: frozenset[str] = frozenset(
+    {
         "navigate",
         "navigate-back",
         "navigate-forward",
         "reload",
         "open",
-    )
+    }
+)
+
+
+def command_invalidates_tab_context(args: Sequence[str]) -> bool:
+    """该命令成功后是否会替换当前文档，从而使该标签页的旧凭证全部失效。"""
+    if not args:
+        return False
+    cmd = str(args[0])
+    if cmd in _TAB_INVALIDATING_COMMANDS:
+        return True
+    if cmd in ("step", "plan"):
+        return any(
+            act in _TAB_INVALIDATING_COMMANDS
+            for act in _extract_step_or_plan_actions(args)
+        )
+    return False
 
 
 def command_invalidates_window_context(args: Sequence[str]) -> bool:

@@ -798,6 +798,36 @@ class SessionManager:
             or "unrecognized subcommand 'open'" in combined
         )
 
+    async def _enrich_agent_window_id(self, session: BskSession) -> None:
+        """冷启动 ``bsk open`` 省略 ``agent_window_id`` 时轻量补查，保障崩溃恢复 ``recover_orphans`` 精确比对。"""
+        if not session.is_valid() or session.agent_window_id > 0:
+            return
+        try:
+            res = await self._runner.run(["session", "list", "--json"], timeout=3.0)
+            if res.ok and res.data is not None:
+                items = (
+                    res.data
+                    if isinstance(res.data, list)
+                    else (res.data.get("sessions") if isinstance(res.data, dict) else None)
+                )
+                if isinstance(items, list):
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        if str(item.get("session_id") or "").strip() != session.session_id:
+                            continue
+                        raw_wid = item.get("agent_window_id")
+                        if isinstance(raw_wid, int) and not isinstance(raw_wid, bool) and raw_wid > 0:
+                            session.agent_window_id = raw_wid
+                            return
+        except Exception:  # noqa: BLE001 - 补查绝不阻断主路径
+            pass
+        if session.agent_window_id <= 0:
+            self._logger.warning(
+                "冷启动 bsk open 返回的会话 %s 未含 agent_window_id（0），崩溃恢复时将无法按窗口 ID 精确比对。",
+                session.session_id,
+            )
+
     async def open_with_session(
         self,
         key: str,
@@ -925,6 +955,8 @@ class SessionManager:
                     ):
                         if not partial.browser_instance_id and resolved_browser:
                             partial.browser_instance_id = resolved_browser
+                        if partial.agent_window_id <= 0:
+                            await self._enrich_agent_window_id(partial)
                         self._journal_add(partial)
                         if entry.closed:
                             with contextlib.suppress(Exception):
@@ -975,6 +1007,8 @@ class SessionManager:
 
             if not fresh.browser_instance_id and resolved_browser:
                 fresh.browser_instance_id = resolved_browser
+            if fresh.agent_window_id <= 0:
+                await self._enrich_agent_window_id(fresh)
             self._journal_add(fresh)
             if entry.closed:
                 with contextlib.suppress(Exception):

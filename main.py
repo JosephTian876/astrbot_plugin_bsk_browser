@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 from pathlib import Path
 from typing import Any
 
@@ -1187,7 +1188,7 @@ class BskBrowserPlugin(Star):
         if not color:
             color = str(getattr(self.settings, "controller_color", "") or "").strip()
 
-        if not agent_name and event is not None:
+        if (not agent_name or not color) and event is not None:
             resolver = getattr(self._cep_bridge, "resolve_controller_identity", None)
             if callable(resolver):
                 try:
@@ -1202,7 +1203,8 @@ class BskBrowserPlugin(Star):
                     try:
                         ident = await resolver(user_id=sender, platform_id=platform_id)
                         if isinstance(ident, dict):
-                            agent_name = str(ident.get("agent_name") or "").strip()
+                            if not agent_name:
+                                agent_name = str(ident.get("agent_name") or "").strip()
                             if not project:
                                 project = str(ident.get("project") or "").strip()
                             if not color:
@@ -2596,11 +2598,26 @@ class BskBrowserPlugin(Star):
             want_llm_image = self._provider_supports_vision(event)
 
         if args.get("send_to_user"):
-            try:
-                yield event.image_result(payload.path)
-            except Exception as exc:  # noqa: BLE001
-                astrbot_logger.warning("[bsk_browser] bsk_inspect 发送截图失败：%r", exc)
-                message = f"{message}\n（图片发送失败了，截图文件在：{payload.path}）"
+            send_fn = getattr(event, "send", None)
+            if callable(send_fn):
+                # 真实 AstrBot 运行时契约：通过 event.send() 独立发图，严禁先 yield MessageEventResult
+                # 再 yield CallToolResult（否则 FunctionToolExecutor 产出 None 会令 ToolLoopAgentRunner
+                # 提前进入 AgentState.DONE 并重复追加同一 tool_call_id）。
+                try:
+                    img_msg = event.image_result(payload.path)
+                    sent_ret = send_fn(img_msg)
+                    if inspect.isawaitable(sent_ret):
+                        await sent_ret
+                except Exception as exc:  # noqa: BLE001
+                    astrbot_logger.warning("[bsk_browser] bsk_inspect 发送截图失败：%r", exc)
+                    message = f"{message}\n（图片发送失败了，截图文件在：{payload.path}）"
+            else:
+                # 仅兼容无 event.send 的轻量历史单测替身。
+                try:
+                    yield event.image_result(payload.path)
+                except Exception as exc:  # noqa: BLE001
+                    astrbot_logger.warning("[bsk_browser] bsk_inspect 发送截图失败：%r", exc)
+                    message = f"{message}\n（图片发送失败了，截图文件在：{payload.path}）"
             yield await self._build_screenshot_llm_result(
                 payload, message, include_image=want_llm_image
             )
@@ -2899,14 +2916,25 @@ class BskBrowserPlugin(Star):
         if payload.warning:
             message = f"{message}\n注意：{payload.warning}"
 
-        # 先把图片 yield 给用户，再 yield 文本回灌给模型。
-        #   注意 async generator 里不能写 `return <值>`（会是 SyntaxError），
-        #   要把文本也 yield 出去。
-        try:
-            yield event.image_result(payload.path)
-        except Exception as exc:  # noqa: BLE001 - 发图失败不应吞掉文本回执
-            astrbot_logger.warning("[bsk_browser] 发送截图失败：%r", exc)
-            message = f"{message}\n（图片发送失败了，截图文件在：{payload.path}）"
+        # 真实 AstrBot 运行时契约：通过 event.send() 独立发图，严禁先 yield MessageEventResult
+        # 再 yield 文本回执（否则 FunctionToolExecutor 产出 None 会触发 AgentState.DONE 并重复追加 tool_call_id）。
+        send_fn = getattr(event, "send", None)
+        if callable(send_fn):
+            try:
+                img_msg = event.image_result(payload.path)
+                sent_ret = send_fn(img_msg)
+                if inspect.isawaitable(sent_ret):
+                    await sent_ret
+            except Exception as exc:  # noqa: BLE001 - 发图失败不应吞掉文本回执
+                astrbot_logger.warning("[bsk_browser] 发送截图失败：%r", exc)
+                message = f"{message}\n（图片发送失败了，截图文件在：{payload.path}）"
+        else:
+            # 仅兼容无 event.send 的轻量历史单测替身。
+            try:
+                yield event.image_result(payload.path)
+            except Exception as exc:  # noqa: BLE001 - 发图失败不应吞掉文本回执
+                astrbot_logger.warning("[bsk_browser] 发送截图失败：%r", exc)
+                message = f"{message}\n（图片发送失败了，截图文件在：{payload.path}）"
 
         yield message
 

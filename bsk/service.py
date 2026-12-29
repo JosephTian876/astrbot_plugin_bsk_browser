@@ -1916,7 +1916,9 @@ class BskService(_V040ServiceMixin):
         entries = entries if isinstance(entries, dict) else {}
 
         sessions: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
         for key, session_id in self._owned().items():
+            seen_keys.add(key)
             entry = entries.get(key)
             if entry is not None and not getattr(entry, "closed", False):
                 state = "active"
@@ -1937,6 +1939,24 @@ class BskService(_V040ServiceMixin):
                     ),
                     "current": bool(current) and key == current,
                     "state": state,
+                }
+            )
+
+        # 合并 SessionManager 中已纳管但尚未登记进 _owned 的活跃会话（例如冷启动异常局部纳管）。
+        for key, entry in entries.items():
+            if key in seen_keys or getattr(entry, "closed", False):
+                continue
+            live_sess = getattr(entry, "session", None)
+            live_sid = getattr(live_sess, "session_id", "") if live_sess is not None else ""
+            if not live_sid:
+                continue
+            sessions.append(
+                {
+                    "key": key,
+                    "session_id": live_sid,
+                    "browser_instance_id": getattr(live_sess, "browser_instance_id", ""),
+                    "current": bool(current) and key == current,
+                    "state": "active",
                 }
             )
 

@@ -354,16 +354,31 @@ class _V040ServiceMixin:
                 cold_flags += ["--width", str(int(width)), "--height", str(int(height))]
             if incognito:
                 cold_flags.append("--incognito")
-            session, fast_result = await open_with_session_fn(
-                target_key,
-                url,
-                open_args=open_flags,
-                cold_args=cold_flags,
-                browser=browser,
-                focus=focus,
-                allow_cold_start=allow_cold,
-                timeout=open_timeout,
-            )
+            try:
+                session, fast_result = await open_with_session_fn(
+                    target_key,
+                    url,
+                    open_args=open_flags,
+                    cold_args=cold_flags,
+                    browser=browser,
+                    focus=focus,
+                    allow_cold_start=allow_cold,
+                    timeout=open_timeout,
+                )
+            except BskError:
+                # 若冷启动在建窗后导航失败并纳管了局部会话，立刻登记 _owned 避免对 list_sessions 隐身。
+                entries_map = getattr(self.sessions, "_entries", None)
+                if isinstance(entries_map, dict):
+                    adopted = entries_map.get(target_key)
+                    adopted_sid = (
+                        getattr(getattr(adopted, "session", None), "session_id", "")
+                        if adopted is not None and not getattr(adopted, "closed", False)
+                        else ""
+                    )
+                    if adopted_sid:
+                        self._owned()[target_key] = adopted_sid
+                        self._current_key_slot()[0] = target_key
+                raise
             if session is not None and fast_result is not None:
                 data = fast_result.data if isinstance(fast_result.data, dict) else {}
                 self._owned()[target_key] = session.session_id
@@ -1539,9 +1554,9 @@ class _V040ServiceMixin:
                     logger=self._logger,
                 )
                 payload_text = json.dumps(doc_to_save, ensure_ascii=False, indent=2)
-                await asyncio.to_thread(staged_path.write_text, payload_text, encoding="utf-8")
                 target_file = staged_path
             elif file_ref:
+                payload_text = ""
                 target_file = resolve_recipe_file(
                     file_ref, data_dir=data_dir, logger=self._logger
                 )
@@ -1553,6 +1568,10 @@ class _V040ServiceMixin:
                 )
 
             try:
+                if staged_path is not None:
+                    await asyncio.to_thread(
+                        staged_path.write_text, payload_text, encoding="utf-8"
+                    )
                 res = await self.runner.run_or_raise(
                     ["recipe", "save", "--file", str(target_file), "--json"],
                     timeout=self._timeout(30.0),
@@ -1565,12 +1584,15 @@ class _V040ServiceMixin:
             if isinstance(res.data, dict):
                 res_name = str(res.data.get("name") or "").strip()
             resolved_name = res_name or doc_name or name.strip() or target_file.stem
-            return {
+            out_payload: dict[str, Any] = {
                 "action": recipe_action,
                 "name": resolved_name,
-                "file": str(target_file),
+                "file": "" if staged_path is not None else str(target_file),
                 "data": res.data,
             }
+            if staged_path is not None:
+                out_payload["staged_file"] = str(staged_path)
+            return out_payload
 
         if recipe_action == "run":
             if not name:
