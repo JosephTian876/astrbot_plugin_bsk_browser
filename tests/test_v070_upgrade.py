@@ -231,7 +231,7 @@ class _RecordingRunner:
 
 
 class TestNativeVomV2Passthrough(unittest.TestCase):
-    """#7 解除 VOM v2 3000 字 / 40 元素二次截断，保留完整树缩进与恢复提示。"""
+    """解除 VOM v2 3000 字 / 40 元素二次截断，保留完整树缩进与恢复提示。"""
 
     def _build_large_vom_v2(self, count: int = 65) -> str:
         lines = [
@@ -709,7 +709,7 @@ class TestMultimodalScreenshotAndCepRoleBadge(unittest.IsolatedAsyncioTestCase):
                     if user_id == "u_master":
                         return {
                             "ok": True,
-                            "display_name": "冬马和纱",
+                            "display_name": "小伴",
                             "theme_color": "#3B82F6",
                         }
                     return {"ok": False}
@@ -736,14 +736,14 @@ class TestMultimodalScreenshotAndCepRoleBadge(unittest.IsolatedAsyncioTestCase):
                     unified_msg_origin="qq:private:u_master",
                 )
                 reply = await plugin.bsk_session(admin, action="start", focus=True)
-                self.assertIn("冬马和纱 · AstrBot", reply)
+                self.assertIn("小伴 · AstrBot", reply)
                 self.assertIn("弹到前台", reply)
 
                 start_call = next(c for c in fake.calls if c[:2] == ["session", "start"])
                 self.assertIn("--focus", start_call)
                 self.assertNotIn("--no-focus", start_call)
                 self.assertIn("--agent-name", start_call)
-                self.assertEqual(start_call[start_call.index("--agent-name") + 1], "冬马和纱 · AstrBot")
+                self.assertEqual(start_call[start_call.index("--agent-name") + 1], "小伴 · AstrBot")
                 self.assertIn("--project", start_call)
                 self.assertEqual(start_call[start_call.index("--project") + 1], "AstrBot")
                 self.assertIn("--controller-color", start_call)
@@ -752,10 +752,10 @@ class TestMultimodalScreenshotAndCepRoleBadge(unittest.IsolatedAsyncioTestCase):
                 await plugin.terminate()
 
 
-class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
-    """Wave 3 盲审 P0/P1/P2/P3 根治回归测试。"""
+class TestV070HardeningRegressions(unittest.IsolatedAsyncioTestCase):
+    """v0.7.0 并发隔离、协作凭证、守护自愈与边界回归测试。"""
 
-    async def test_p0_multi_session_cold_open_uses_distinct_scopes_and_blocks_sid_collision(self) -> None:
+    async def test_multi_session_cold_open_uses_distinct_scopes_and_blocks_sid_collision(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings = parse_settings({"browser_instance_id": "b1", "max_sessions": 4}, data_dir=tmp)
             fake = _RecordingRunner()
@@ -785,10 +785,10 @@ class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(svc.sessions._entries["umo_A"].session.session_id, "sidA")
             await svc.shutdown()
 
-    async def test_p1_hot_open_uncertain_busy_coop_journal_and_badge_rebuild(self) -> None:
+    async def test_hot_open_uncertain_busy_coop_journal_and_badge_rebuild(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings = parse_settings(
-                {"browser_instance_id": "b1", "controller_name": "和纱 · AstrBot"},
+                {"browser_instance_id": "b1", "controller_name": "小伴 · AstrBot"},
                 data_dir=tmp,
             )
             fake = _RecordingRunner()
@@ -864,7 +864,7 @@ class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
                 await svc.open_url("k_hot", "https://example.com/blocked")
             await svc.shutdown()
 
-    async def test_p1_cold_open_with_nav_payload_but_missing_sid_never_double_opens(self) -> None:
+    async def test_cold_open_with_nav_payload_but_missing_sid_never_double_opens(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings = parse_settings({"browser_instance_id": "b1"}, data_dir=tmp)
             fake = _RecordingRunner()
@@ -878,7 +878,7 @@ class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
             open_calls = [c for c in fake.calls if c[0] == "open"]
             self.assertEqual(len(open_calls), 1)
 
-    async def test_p1_step_and_plan_strict_actions_attach_observation(self) -> None:
+    async def test_step_and_plan_strict_actions_attach_observation(self) -> None:
         # 单元分类校验
         self.assertEqual(
             cooperation.classify_command_coop(
@@ -941,7 +941,7 @@ class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(step_call[step_call.index("--observation") + 1], "obs_70")
             await svc.shutdown()
 
-    async def test_p1_daemon_stop_lock_race_and_ready_timeout_returns_false(self) -> None:
+    async def test_daemon_stop_lock_race_and_ready_timeout_returns_false(self) -> None:
         import asyncio as _asyncio
 
         class _FakeProc:
@@ -986,7 +986,7 @@ class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(sup2.owns_process)
         self.assertTrue(proc2.terminated)
 
-    async def test_p2_run_step_dynamic_timeout_tail_hint_and_upload_download_reject_sync_after(self) -> None:
+    async def test_run_step_dynamic_timeout_tail_hint_and_upload_download_reject_sync_after(self) -> None:
         # 1. run_step 动态超时计入 timeout_ms + wait_timeout_ms
         with tempfile.TemporaryDirectory() as tmp:
             settings = parse_settings(
@@ -1035,7 +1035,7 @@ class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
         self.assertIn(pages.TRUNCATION_NOTE, clipped)
         self.assertIn("[hint: run `bsk sync --find <kw>` to filter]", clipped)
 
-    async def test_p3_empty_screenshot_not_reported_over_8mib_and_stop_rejects_new_params(self) -> None:
+    async def test_empty_screenshot_not_reported_over_8mib_and_stop_rejects_new_params(self) -> None:
         # 1. stop 拒绝 focus / agent_name / project / controller_color
         for bad_kw in (
             {"focus": True},
@@ -1076,8 +1076,8 @@ class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(name, "已配助手")
             self.assertEqual(color, "#112233")
 
-    async def test_r2_real_astrbot_executor_screenshot_dual_channel_single_yield(self) -> None:
-        """P1(R2): 经真实 AstrBot FunctionToolExecutor._execute_local 执行 send_to_user=True 必须仅产 1 个 CallToolResult。"""
+    async def test_real_astrbot_executor_screenshot_dual_channel_single_yield(self) -> None:
+        """经真实 AstrBot FunctionToolExecutor._execute_local 执行 send_to_user=True 必须仅产 1 个 CallToolResult。"""
         try:
             from astrbot.core.agent.run_context import ContextWrapper
             from astrbot.core.agent.tool import FunctionTool
@@ -1130,7 +1130,7 @@ class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
                 sent_messages: list[object] = []
 
                 class _RealLikeEvent(AstrMessageEvent):
-                    unified_msg_origin = "qq:private:u_r2"
+                    unified_msg_origin = "qq:private:u_exec"
 
                     def __init__(self) -> None:
                         self._result = None
@@ -1139,10 +1139,10 @@ class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
                         return True
 
                     def get_sender_id(self) -> str:
-                        return "u_r2"
+                        return "u_exec"
 
                     def get_session_id(self) -> str:
-                        return "s_r2"
+                        return "s_exec"
 
                     async def send(self, message) -> None:
                         sent_messages.append(message)
@@ -1209,8 +1209,8 @@ class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
             finally:
                 await plugin.terminate()
 
-    async def test_r2_cooperation_step_plan_nav_invalidation_top_refs_and_cold_open_recovery(self) -> None:
-        """P2(R2): step/plan 导航失效与顶层 source/from/to ref 检测；冷启动缺 window_id 补查与局部纳管 _owned 同步。"""
+    async def test_cooperation_step_plan_nav_invalidation_top_refs_and_cold_open_recovery(self) -> None:
+        """step/plan 导航失效与顶层 source/from/to ref 检测；冷启动缺 window_id 补查与局部纳管 _owned 同步。"""
         # 1. step/plan 导航动作触发标签页上下文失效与离空白页标记
         self.assertTrue(
             cooperation.command_invalidates_tab_context(
@@ -1286,7 +1286,7 @@ class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(recs2["s_part"].agent_window_id, 888)
             await svc.shutdown()
 
-        # 4. P3(R2): 配置了 controller_name 但留空 controller_color 时仍可读取 CEP 角色主题色
+        # 4. 配置了 controller_name 但留空 controller_color 时仍可读取 CEP 角色主题色
         with tempfile.TemporaryDirectory() as tmp, _load_main_isolated() as (main_mod, _registry):
             class _ColorOnlyCep:
                 def capabilities(self):
@@ -1323,9 +1323,9 @@ class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
             finally:
                 await plugin.terminate()
 
-    async def test_r3_fill_clear_before_hot_open_coop_nested_timeout_policy_and_dead_list(self) -> None:
-        """Wave 3 Round 3: fill clear_before、热复用 open 协作凭证、嵌套 data.session_id、隐式 target 策略与死会话列表清洗。"""
-        # 1. P1-1: fill + no_clear=True 必须生成 clear_before=False（严禁发 no_clear 撞 deny_unknown_fields）
+    async def test_fill_clear_before_hot_open_coop_nested_timeout_policy_and_dead_list(self) -> None:
+        """fill clear_before、热复用 open 协作凭证、嵌套 data.session_id、隐式 target 策略与死会话列表清洗。"""
+        # 1. fill + no_clear=True 必须生成 clear_before=False（严禁发 no_clear 撞 deny_unknown_fields）
         fill_params = BskService._build_step_params_from_interact(
             "fill", {"target": "@e1", "value": "hello", "no_clear": True, "timeout_ms": 5000}
         )
@@ -1361,7 +1361,7 @@ class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
             {"source": {"ref": "e8"}, "target": {"ref": "e9"}},
         )
 
-        # 2. P1-2: classify_command_coop("open") 与热复用 open 必带 --context（严格模式还须 --observation）
+        # 2. classify_command_coop("open") 与热复用 open 必带 --context（严格模式还须 --observation）
         self.assertEqual(
             cooperation.classify_command_coop(["open", "https://a.com", "--session", "s1"]),
             cooperation.COOP_MODE_STRICT_BOOTSTRAP,
@@ -1378,23 +1378,23 @@ class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
             fake = _RecordingRunner()
             # 模拟真实 bsk 0.7.1 open --json：省略 control_policy，带 ctx / context_id / observation_id
             fake.handlers[("open",)] = lambda _c: {
-                "session_id": "s_r3",
+                "session_id": "s_coop",
                 "browser_instance_id": "b1",
                 "agent_window_id": 101,
                 "tab_id": 7,
                 "final_url": "https://example.com/",
-                "ctx": "ctx_r3",
-                "context_id": "ctx_r3",
-                "observation_id": "obs_r3",
+                "ctx": "ctx_coop",
+                "context_id": "ctx_coop",
+                "observation_id": "obs_coop",
                 "observation": {"text": '@vom 2\nL1 page\n  @e1 button "OK"', "tab_id": 7},
             }
             fake.handlers[("click",)] = lambda _c: {"ok": True}
             svc = BskService(settings, runner=fake)
 
             # 冷启动 open（省略 control_policy）-> 必须按 target 策略缓存，连续两次 click 不触发额外 sync
-            await svc.open_url("k_r3", "https://example.com/")
-            await svc.interact("k_r3", "click", target="@e1")
-            await svc.interact("k_r3", "click", target="@e1")
+            await svc.open_url("k_coop", "https://example.com/")
+            await svc.interact("k_coop", "click", target="@e1")
+            await svc.interact("k_coop", "click", target="@e1")
             self.assertEqual(sum(1 for c in fake.calls if c[:2] == ["cooperate", "sync"]), 0)
 
             # 热复用 open 在非 relaxed_unshared（旧版/共享页）下必带 --context 与 --observation
@@ -1404,12 +1404,12 @@ class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
                 supports_policy=True,
                 supports_relaxed_unshared=False,
             )
-            await svc.open_url("k_r3", "https://example.com/2")
+            await svc.open_url("k_coop", "https://example.com/2")
             last_open = [c for c in fake.calls if c and c[0] == "open"][-1]
             self.assertIn("--context", last_open)
             self.assertIn("--observation", last_open)
 
-            # 3. P1-3: 冷启动导航超时嵌套 data.session_id 必须纳管落盘且绝不误判不支持冷启动
+            # 3. 冷启动导航超时嵌套 data.session_id 必须纳管落盘且绝不误判不支持冷启动
             fake.handlers[("session", "list")] = lambda _c: {
                 "sessions": [{"session_id": "s_nested_to", "agent_window_id": 505}]
             }
@@ -1443,7 +1443,7 @@ class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
             self.assertIn("s_nested_to", recs)
             self.assertEqual(recs["s_nested_to"].agent_window_id, 505)
 
-            # 4. P3: 热会话 BskSessionGone 后冷重建失败，list_sessions 绝不能把死会话标为 active
+            # 4. 热会话 BskSessionGone 后冷重建失败，list_sessions 绝不能把死会话标为 active
             call_seq = {"n": 0}
 
             def _gone_then_fail(_c: list[str]) -> BskResult:
@@ -1462,10 +1462,10 @@ class TestWave3BlindReviewHardening(unittest.IsolatedAsyncioTestCase):
 
             fake.handlers[("open",)] = _gone_then_fail
             with self.assertRaises(errors.BskError):
-                await svc.open_url("k_r3", "https://example.com/dead")
+                await svc.open_url("k_coop", "https://example.com/dead")
             listed_after_dead = svc.list_sessions()["sessions"]
             self.assertFalse(
-                any(item["key"] == "k_r3" and item["state"] == "active" for item in listed_after_dead)
+                any(item["key"] == "k_coop" and item["state"] == "active" for item in listed_after_dead)
             )
             await svc.shutdown()
 

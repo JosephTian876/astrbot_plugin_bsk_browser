@@ -10,7 +10,7 @@
 
 ### 新增与核心升级
 
-- **原生 VOM v2 / `@vom-diff 1` 透传（解除 `#7` 3000 字 / 40 元素二次截断，`bsk/pages.py`、`bsk/config.py`、`bsk/service.py`）**：
+- **原生 VOM v2 / `@vom-diff 1` 透传（解除 3000 字 / 40 元素二次截断，`bsk/pages.py`、`bsk/config.py`、`bsk/service.py`）**：
   - 新增 `vom_render_mode`（默认 `native`，保留 `legacy_summary` 兼容），`render_native_vom()` 原样保留树状缩进、`[state ...]`、`[field:]`/`[ctx:]`、全部 `@eN` 元素（不再硬截 40 个）与尾部 `bsk` 恢复提示；
   - `max_page_chars` 默认抬升至 `8000`（上限 `50000`），并支持设为 `0`（完全信任 `bsk 0.7.1+` 原生 4–6 KiB 紧凑预算，不做二次截断）。
 - **`bsk_interact` 一次操作合并同步（`sync_after` / `until_visible`，`bsk/tools.py`、`bsk/service.py`、`main.py`）**：
