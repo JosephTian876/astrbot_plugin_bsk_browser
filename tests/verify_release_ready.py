@@ -27,8 +27,8 @@ from pathlib import Path
 PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
 
-ASTRBOT_APP = os.environ.get("ASTRBOT_APP_PATH", r"D:\AstrBot\backend\app")
-if os.path.isdir(ASTRBOT_APP):
+ASTRBOT_APP = os.environ.get("ASTRBOT_APP_PATH", "").strip()
+if ASTRBOT_APP and os.path.isdir(ASTRBOT_APP):
     sys.path.insert(0, ASTRBOT_APP)
 
 # 钉住 AstrBot 的 root，避免它在项目目录里生成 data/。
@@ -157,7 +157,7 @@ def main() -> int:
         f"version={version!r}",
     )
 
-    # astrbot_version 必须是合法约束（用 AstrBot 自己的校验函数）
+    # astrbot_version 必须是合法约束（优先用 AstrBot 校验函数，无框架时退回 packaging）
     spec = meta.get("astrbot_version")
     if spec:
         try:
@@ -169,17 +169,40 @@ def main() -> int:
                 bool(ok),
                 "" if ok else "AstrBot 校验函数判定该约束不合法",
             )
+        except ModuleNotFoundError:
+            try:
+                from packaging.specifiers import SpecifierSet
+
+                SpecifierSet(str(spec))
+                check(
+                    f"astrbot_version 合法（{spec}）",
+                    True,
+                    "独立 CI 环境：已通过 packaging.SpecifierSet 校验",
+                )
+            except Exception as exc:  # noqa: BLE001
+                check(f"astrbot_version 合法（{spec}）", False, repr(exc))
         except Exception as exc:  # noqa: BLE001
             check(f"astrbot_version 合法（{spec}）", False, repr(exc))
     else:
         warn("astrbot_version", "未声明，AstrBot 将不做版本检查（建议声明以免装到不兼容版本上）")
 
-    # 用 AstrBot 自己的校验函数复核一遍
+    # 用 AstrBot 自己的校验函数复核一遍（无框架环境按 star/updater.py 等价规则校验）
     try:
         from astrbot.core.star.updater import _PluginUpdater
 
         _PluginUpdater.validate_plugin_metadata(meta, "metadata.yaml")
         check("通过 AstrBot 原生 metadata 校验", True, "")
+    except ModuleNotFoundError:
+        missing_or_bad = [
+            f
+            for f in required_fields
+            if not isinstance(meta.get(f), str) or not str(meta.get(f)).strip()
+        ]
+        check(
+            "通过 metadata 校验（独立 CI 等价规则）",
+            not missing_or_bad,
+            f"异常字段：{missing_or_bad}" if missing_or_bad else "无 astrbot 包，已按 star/updater.py 必填非空规则复核",
+        )
     except Exception as exc:  # noqa: BLE001
         check("通过 AstrBot 原生 metadata 校验", False, repr(exc))
 

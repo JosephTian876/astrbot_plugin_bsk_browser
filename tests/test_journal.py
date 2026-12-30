@@ -42,7 +42,7 @@ def make_entry(session_id: str, window_id: int = 42, **overrides) -> JournalEntr
     """造一条 journal 记录。"""
     values = {
         "session_id": session_id,
-        "browser_instance_id": "c900a3da",
+        "browser_instance_id": "a0b1c2d3",
         "agent_window_id": window_id,
         "created_at": time.time(),
         "pid": os.getpid(),
@@ -147,7 +147,7 @@ class TestBasicReadWrite(JournalTestCase):
         self.assertIsInstance(raw["entries"], list)
         self.assertEqual(raw["entries"][0]["session_id"], "mnaa")
         self.assertEqual(raw["entries"][0]["agent_window_id"], 7)
-        self.assertEqual(raw["entries"][0]["browser_instance_id"], "c900a3da")
+        self.assertEqual(raw["entries"][0]["browser_instance_id"], "a0b1c2d3")
         # 跨进程的时间戳必须是墙钟，且是合理的当前时间附近。
         self.assertAlmostEqual(raw["entries"][0]["created_at"], time.time(), delta=60)
         self.assertEqual(raw["entries"][0]["pid"], os.getpid())
@@ -654,11 +654,11 @@ class TestJournalEntry(unittest.TestCase):
 
     def test_from_json_strips_whitespace(self) -> None:
         entry = JournalEntry.from_json(
-            {"session_id": "  mnaa  ", "browser_instance_id": " c900a3da "}
+            {"session_id": "  mnaa  ", "browser_instance_id": " a0b1c2d3 "}
         )
         assert entry is not None
         self.assertEqual(entry.session_id, "mnaa")
-        self.assertEqual(entry.browser_instance_id, "c900a3da")
+        self.assertEqual(entry.browser_instance_id, "a0b1c2d3")
 
     def test_entry_is_frozen(self) -> None:
         entry = make_entry("mnaa")
@@ -701,7 +701,7 @@ class TestRequestIdAndState(JournalTestCase):
                     "entries": [
                         {
                             "session_id": "mnaa",
-                            "browser_instance_id": "c900a3da",
+                            "browser_instance_id": "a0b1c2d3",
                             "agent_window_id": 111,
                             "created_at": 1.0,
                             "pid": 1234,
@@ -731,7 +731,7 @@ class TestRequestIdAndState(JournalTestCase):
                             "session_id": "",
                             "request_id": "T1",
                             "state": "prepared",
-                            "browser_instance_id": "c900a3da",
+                            "browser_instance_id": "a0b1c2d3",
                             "created_at": 2.0,
                             "pid": 99,
                         }

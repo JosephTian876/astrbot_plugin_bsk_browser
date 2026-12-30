@@ -40,6 +40,15 @@ Thumbs.db
 local_config.json
 *.local.json
 .commitmsg
+.env
+.env.*
+*.db
+*.sqlite
+*.sqlite3
+*.orig
+*.bak
+*_SUMMARY.md
+REPORT.md
 
 # AstrBot 运行期数据目录 —— 绝不属于插件源码，绝不能提交
 #

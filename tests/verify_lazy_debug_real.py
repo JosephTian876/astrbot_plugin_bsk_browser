@@ -24,7 +24,7 @@
 ``llm_tools`` 注册表，并让工具经**真实的** ``call_local_llm_tool`` 执行。
 
 用法：
-    & 'D:\\AstrBot\\backend\\python\\python.exe' tests/verify_lazy_debug_real.py
+    & '<AstrBot Python 路径>' tests/verify_lazy_debug_real.py
 
 退出码：全部通过 0，有任何失败 1。
 """
@@ -48,7 +48,7 @@ for path in (PROJECT, HERE):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-_ASTRBOT_APP = os.environ.get("ASTRBOT_APP_PATH", r"D:\AstrBot\backend\app")
+_ASTRBOT_APP = os.environ.get("ASTRBOT_APP_PATH", "").strip()
 _ASTRBOT_ROOT = os.environ.get("ASTRBOT_ROOT", str(Path.home() / ".astrbot"))
 os.environ.setdefault("ASTRBOT_ROOT", _ASTRBOT_ROOT)
 for path in (_ASTRBOT_APP, _ASTRBOT_ROOT):

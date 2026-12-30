@@ -41,7 +41,7 @@ mode = sys.argv[1] if len(sys.argv) > 1 else "ok"
 if mode == "ok":
     sys.stdout.write(json.dumps({{"session_id": "mnaa", "ok": True}}))
 elif mode == "ok_array":
-    sys.stdout.write(json.dumps([{{"instance_id": "c900a3da"}}]))
+    sys.stdout.write(json.dumps([{{"instance_id": "a0b1c2d3"}}]))
 elif mode == "empty":
     pass
 elif mode == "notfound":
@@ -293,7 +293,7 @@ class TestRunSuccess(RunnerTestBase):
         result = await self.run_fake("ok_array")
         self.assertTrue(result.ok)
         self.assertIsInstance(result.data, list)
-        self.assertEqual(result.data[0]["instance_id"], "c900a3da")
+        self.assertEqual(result.data[0]["instance_id"], "a0b1c2d3")
 
     async def test_empty_output_still_ok(self) -> None:
         """没有输出的成功命令不应被判失败。"""

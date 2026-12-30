@@ -150,7 +150,7 @@ class FakeRunner:
         call = list(args)
         self.calls.append(call)
         if call[:2] == ["session", "start"]:
-            data: Any = {"session_id": "mnaa", "browser_instance_id": "c900a3da"}
+            data: Any = {"session_id": "mnaa", "browser_instance_id": "a0b1c2d3"}
         else:
             data = {}
         return BskResult(ok=True, exit_code=0, data=data)
@@ -165,7 +165,7 @@ def make_settings(**overrides: Any) -> Any:
     raw: dict[str, Any] = {
         "bsk_path": "bsk",
         # 显式指定浏览器，避免触发 probe_browser 里的同步子进程探测。
-        "browser_instance_id": "c900a3da",
+        "browser_instance_id": "a0b1c2d3",
         "command_timeout_sec": 60.0,
     }
     raw.update(overrides)
@@ -175,7 +175,7 @@ def make_settings(**overrides: Any) -> Any:
 def make_entry(session_id: str = "mnaa") -> JournalEntry:
     return JournalEntry(
         session_id=session_id,
-        browser_instance_id="c900a3da",
+        browser_instance_id="a0b1c2d3",
         agent_window_id=42,
         created_at=1.0,
         pid=1,

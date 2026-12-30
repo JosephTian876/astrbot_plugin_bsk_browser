@@ -15,7 +15,7 @@
     "description": "目标浏览器",
     "type": "string",
     "default": "",
-    "hint": "留空即可：插件会自动使用唯一一个已连接 bsk 的浏览器；如果同时连了好几个，工具会报错并让你回来这里指定。要指定的话，先在聊天里让机器人查一次浏览器列表，或在终端执行 bsk browsers --json，把结果里的 instance_id（形如 c900a3da）填到这里。"
+    "hint": "留空即可：插件会自动使用唯一一个已连接 bsk 的浏览器；如果同时连了好几个，工具会报错并让你回来这里指定。要指定的话，先在聊天里让机器人查一次浏览器列表，或在终端执行 bsk browsers --json，把结果里的 instance_id（形如 a0b1c2d3）填到这里。"
   },
   "command_timeout_sec": {
     "description": "单条命令超时（秒）",

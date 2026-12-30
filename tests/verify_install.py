@@ -26,7 +26,7 @@ import tempfile
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parent.parent
-ASTRBOT_APP = os.environ.get("ASTRBOT_APP_PATH", r"D:\AstrBot\backend\app")
+ASTRBOT_APP = os.environ.get("ASTRBOT_APP_PATH", "").strip()
 
 RESULTS: list[tuple[str, bool, str]] = []
 

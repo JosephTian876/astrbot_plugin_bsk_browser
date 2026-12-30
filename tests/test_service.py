@@ -138,7 +138,7 @@ class FakeRunner:
         command = self._command_of(call)
 
         if command == "session start":
-            data: Any = {"session_id": "mnaa", "browser_instance_id": "c900a3da"}
+            data: Any = {"session_id": "mnaa", "browser_instance_id": "a0b1c2d3"}
         elif command == "observe":
             data = {
                 "text": '@vom 1\nL1 page\n  RootWebArea "Example Domain"',
@@ -163,7 +163,7 @@ def make_settings(**overrides: Any) -> Any:
     raw: dict[str, Any] = {
         "bsk_path": "bsk",
         # 显式指定浏览器，避免触发 probe_browser 里的同步子进程探测。
-        "browser_instance_id": "c900a3da",
+        "browser_instance_id": "a0b1c2d3",
         "command_timeout_sec": 60.0,
     }
     raw.update(overrides)
@@ -740,9 +740,9 @@ class TestPickBrowserFromProbe(unittest.TestCase):
         这是最常见的场景（实测本机就只有一个 edge），一旦这里退化成报错，
         所有"本来不用配置就能用"的用户全部被打断 —— 那是比原缺陷更糟的倒退。
         """
-        payload = browsers_payload(("c900a3da", "edge"))
+        payload = browsers_payload(("a0b1c2d3", "edge"))
 
-        self.assertEqual(BskService._pick_browser_from_probe(payload), "c900a3da")
+        self.assertEqual(BskService._pick_browser_from_probe(payload), "a0b1c2d3")
 
     def test_two_browsers_raise_ambiguous_with_both_ids(self) -> None:
         """2 个且未配置 → 抛歧义异常，且文案里两个 instance_id 都在。
@@ -750,13 +750,13 @@ class TestPickBrowserFromProbe(unittest.TestCase):
         文案里必须有两个 id：只说"有多个浏览器"用户没法照着做，
         他需要把其中一个原样复制到配置里。
         """
-        payload = browsers_payload(("c900a3da", "edge"), ("ab12cd34", "chrome"))
+        payload = browsers_payload(("a0b1c2d3", "edge"), ("ab12cd34", "chrome"))
 
         with self.assertRaises(BskBrowserAmbiguous) as ctx:
             BskService._pick_browser_from_probe(payload)
 
         friendly = ctx.exception.friendly
-        self.assertIn("c900a3da", friendly)
+        self.assertIn("a0b1c2d3", friendly)
         self.assertIn("ab12cd34", friendly)
         self.assertEqual(ctx.exception.code, CODE_BROWSER_AMBIGUOUS)
         # 这是用户配置问题，重试多少次都一样 —— 不许被当成可重试的瞬时故障。
@@ -766,9 +766,9 @@ class TestPickBrowserFromProbe(unittest.TestCase):
         """label 为空时展示不能崩，且要用 ``browser_name`` 兜底。
 
         实测 ``label`` 经常是空字符串。只依赖 label 的文案会变成
-        ``-  (c900a3da)``，用户看不出哪个是 Edge、哪个是 Chrome。
+        ``-  (a0b1c2d3)``，用户看不出哪个是 Edge、哪个是 Chrome。
         """
-        payload = browsers_payload(("c900a3da", "edge"), ("ab12cd34", "chrome"))
+        payload = browsers_payload(("a0b1c2d3", "edge"), ("ab12cd34", "chrome"))
 
         with self.assertRaises(BskBrowserAmbiguous) as ctx:
             BskService._pick_browser_from_probe(payload)
@@ -787,7 +787,7 @@ class TestPickBrowserFromProbe(unittest.TestCase):
         line = BskService._describe_instance(
             BrowserInstance.from_json(
                 {
-                    "instance_id": "c900a3da",
+                    "instance_id": "a0b1c2d3",
                     "browser_name": "chrome",
                     "label": "工作用的 Chrome",
                 }
@@ -795,7 +795,7 @@ class TestPickBrowserFromProbe(unittest.TestCase):
         )
 
         self.assertIn("工作用的 Chrome", line)
-        self.assertIn("c900a3da", line)
+        self.assertIn("a0b1c2d3", line)
 
     def test_message_is_actionable(self) -> None:
         """文案必须可操作：说清"去哪个配置项、填什么"。
@@ -804,7 +804,7 @@ class TestPickBrowserFromProbe(unittest.TestCase):
         字符串，模型要据此告诉用户去改什么配置 —— 只说"有多个浏览器"
         模型也只能干瞪眼。
         """
-        payload = browsers_payload(("c900a3da", "edge"), ("ab12cd34", "chrome"))
+        payload = browsers_payload(("a0b1c2d3", "edge"), ("ab12cd34", "chrome"))
 
         with self.assertRaises(BskBrowserAmbiguous) as ctx:
             BskService._pick_browser_from_probe(payload)
@@ -818,13 +818,13 @@ class TestPickBrowserFromProbe(unittest.TestCase):
     def test_three_browsers_all_listed(self) -> None:
         """3 个以上时一个都不能漏 —— 漏掉的那个恰好是用户想选的就麻烦了。"""
         payload = browsers_payload(
-            ("c900a3da", "edge"), ("ab12cd34", "chrome"), ("77889900", "brave")
+            ("a0b1c2d3", "edge"), ("ab12cd34", "chrome"), ("77889900", "brave")
         )
 
         with self.assertRaises(BskBrowserAmbiguous) as ctx:
             BskService._pick_browser_from_probe(payload)
 
-        for instance_id in ("c900a3da", "ab12cd34", "77889900"):
+        for instance_id in ("a0b1c2d3", "ab12cd34", "77889900"):
             with self.subTest(instance_id=instance_id):
                 self.assertIn(instance_id, ctx.exception.friendly)
 
@@ -834,7 +834,7 @@ class TestPickBrowserFromProbe(unittest.TestCase):
         刻意不静默过滤掉它：那也是一种"替用户做决定"。它确实连着，
         用户有权知道自己有两个实例，以及该避开哪一个。
         """
-        payload = browsers_payload(("c900a3da", "edge"), ("ab12cd34", "chrome"))
+        payload = browsers_payload(("a0b1c2d3", "edge"), ("ab12cd34", "chrome"))
         payload[1]["unresponsive"] = True
 
         with self.assertRaises(BskBrowserAmbiguous) as ctx:
@@ -859,16 +859,16 @@ class TestPickBrowserFromProbe(unittest.TestCase):
         instance_id 正是用户要填进配置的值：它空的既选不中也填不了，
         拿它去凑"多个"只会报一个列不出第二个实例的歧义错误。
         """
-        payload = browsers_payload(("c900a3da", "edge"))
+        payload = browsers_payload(("a0b1c2d3", "edge"))
         payload.append({"browser_name": "ghost", "label": ""})
 
-        self.assertEqual(BskService._pick_browser_from_probe(payload), "c900a3da")
+        self.assertEqual(BskService._pick_browser_from_probe(payload), "a0b1c2d3")
 
     def test_duplicate_instance_ids_count_once(self) -> None:
         """同一个 id 出现两次不算歧义（bsk 理论上不会这样，但别自己吓自己）。"""
-        payload = browsers_payload(("c900a3da", "edge"), ("c900a3da", "edge"))
+        payload = browsers_payload(("a0b1c2d3", "edge"), ("a0b1c2d3", "edge"))
 
-        self.assertEqual(BskService._pick_browser_from_probe(payload), "c900a3da")
+        self.assertEqual(BskService._pick_browser_from_probe(payload), "a0b1c2d3")
 
 
 class TestBrowserProbeIsWiredIntoSessionCreation(ServiceIntegrationCase):
@@ -929,14 +929,14 @@ class TestBrowserProbeIsWiredIntoSessionCreation(ServiceIntegrationCase):
 
         这就是"免配置体验"本身：它绝不能因为这次改动变成报错。
         """
-        self.patch_browsers(browsers_payload(("c900a3da", "edge")))
+        self.patch_browsers(browsers_payload(("a0b1c2d3", "edge")))
         service, runner = self.make(browser_instance_id="")
 
         observation = await service.observe("umo-1")
 
         self.assertTrue(observation is not None)
         start_call = runner.calls_for("session start")[0]
-        self.assertEqual(browser_id_of(start_call), "c900a3da")
+        self.assertEqual(browser_id_of(start_call), "a0b1c2d3")
 
     # --- 分支 1：0 个 → 静默降级 ---
 
@@ -966,14 +966,14 @@ class TestBrowserProbeIsWiredIntoSessionCreation(ServiceIntegrationCase):
         就会退回"不传 --browser、bsk 随便选一个"的老毛病 —— 而且更隐蔽，
         因为异常看起来"处理过了"。这条测试专门钉死这一点。
         """
-        self.patch_browsers(browsers_payload(("c900a3da", "edge"), ("ab12cd34", "chrome")))
+        self.patch_browsers(browsers_payload(("a0b1c2d3", "edge"), ("ab12cd34", "chrome")))
         service, runner = self.make(browser_instance_id="")
 
         with self.assertRaises(BskBrowserAmbiguous) as ctx:
             await service.observe("umo-1")
 
         friendly = ctx.exception.friendly
-        self.assertIn("c900a3da", friendly)
+        self.assertIn("a0b1c2d3", friendly)
         self.assertIn("ab12cd34", friendly)
         # 【反证】绝不能在报错的同时还建出了会话 —— 那说明我们其实选了某个浏览器。
         self.assertEqual(runner.calls_for("session start"), [])
@@ -984,7 +984,7 @@ class TestBrowserProbeIsWiredIntoSessionCreation(ServiceIntegrationCase):
         ``open_page`` 内部会 navigate + observe；歧义在建会话时就该失败，
         所以 navigate 一次都不该发出去。
         """
-        self.patch_browsers(browsers_payload(("c900a3da", "edge"), ("ab12cd34", "chrome")))
+        self.patch_browsers(browsers_payload(("a0b1c2d3", "edge"), ("ab12cd34", "chrome")))
         service, runner = self.make(browser_instance_id="")
 
         with self.assertRaises(BskBrowserAmbiguous):
@@ -1000,7 +1000,7 @@ class TestBrowserProbeIsWiredIntoSessionCreation(ServiceIntegrationCase):
         用户已经明确表态了。这时再去"检测歧义"就是多管闲事，
         而且会让他刚填好的配置失效 —— 最让人恼火的那种 bug。
         """
-        self.patch_browsers(browsers_payload(("c900a3da", "edge"), ("ab12cd34", "chrome")))
+        self.patch_browsers(browsers_payload(("a0b1c2d3", "edge"), ("ab12cd34", "chrome")))
         service, runner = self.make(browser_instance_id="ab12cd34")
 
         await service.observe("umo-1")
@@ -1069,7 +1069,7 @@ class TestBrowserProbeIsWiredIntoSessionCreation(ServiceIntegrationCase):
         即使探测已异步化，仍需起一次 ``bsk browsers`` 子进程，
         绝不能退化成每条命令都探一次。
         """
-        self.patch_browsers(browsers_payload(("c900a3da", "edge")))
+        self.patch_browsers(browsers_payload(("a0b1c2d3", "edge")))
         service, runner = self.make(browser_instance_id="")
 
         await service.observe("umo-1")
@@ -1100,7 +1100,7 @@ class TestBrowserProbeIsWiredIntoSessionCreation(ServiceIntegrationCase):
             return BskResult(
                 ok=True,
                 exit_code=0,
-                data=browsers_payload(("c900a3da", "edge")),
+                data=browsers_payload(("a0b1c2d3", "edge")),
                 elapsed=0.0,
             )
 
@@ -1115,11 +1115,11 @@ class TestBrowserProbeIsWiredIntoSessionCreation(ServiceIntegrationCase):
 
         probed, _ = await asyncio.gather(service.probe_browser(), _other_coroutine())
         self.assertTrue(concurrent_ticked, "事件循环在探测期间被阻塞，其他协程无法运行")
-        self.assertEqual(probed, "c900a3da")
+        self.assertEqual(probed, "a0b1c2d3")
 
     async def test_probe_browser_caps_timeout_at_10s(self) -> None:
         """无论 ``command_timeout_sec`` 配得多大，自动探测超时都不得超过 10 秒。"""
-        self.patch_browsers(browsers_payload(("c900a3da", "edge")))
+        self.patch_browsers(browsers_payload(("a0b1c2d3", "edge")))
         for user_timeout, expected in (
             (5.0, 5.0),
             (8.0, 8.0),
@@ -1132,7 +1132,7 @@ class TestBrowserProbeIsWiredIntoSessionCreation(ServiceIntegrationCase):
                     command_timeout_sec=user_timeout,
                 )
                 picked = await service.probe_browser()
-                self.assertEqual(picked, "c900a3da")
+                self.assertEqual(picked, "a0b1c2d3")
                 self.assertEqual(runner.timeout_for("browsers"), expected)
 
     async def test_probe_browser_propagates_cancellation(self) -> None:
@@ -1210,7 +1210,7 @@ class TestAmbiguousBrowserErrorShape(unittest.TestCase):
     """歧义异常自身的形状 —— 它要能安全地经 ``main.py`` 变成给模型的字符串。"""
 
     def _make(self) -> BskBrowserAmbiguous:
-        payload = browsers_payload(("c900a3da", "edge"), ("ab12cd34", "chrome"))
+        payload = browsers_payload(("a0b1c2d3", "edge"), ("ab12cd34", "chrome"))
         with self.assertRaises(BskBrowserAmbiguous) as ctx:
             BskService._pick_browser_from_probe(payload)
         return ctx.exception
@@ -1317,7 +1317,7 @@ class EvaluateFakeRunner:
         # 建会话永远返回真实形状的 start 载荷，与 payload 无关 ——
         #   否则 evaluate 的载荷会被当成 session start 的返回，会话建不起来。
         if args[:2] == ["session", "start"]:
-            data: Any = {"session_id": "mnaa", "browser_instance_id": "c900a3da"}
+            data: Any = {"session_id": "mnaa", "browser_instance_id": "a0b1c2d3"}
         else:
             data = self.payload
         return BskResult(ok=True, exit_code=0, data=data, elapsed=0.0)

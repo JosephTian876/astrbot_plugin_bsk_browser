@@ -74,7 +74,7 @@ def _ensure_paths() -> None:
         if path not in sys.path:
             sys.path.insert(0, path)
 
-    astrbot_app = os.environ.get("ASTRBOT_APP_PATH", r"D:\AstrBot\backend\app")
+    astrbot_app = os.environ.get("ASTRBOT_APP_PATH", "").strip()
     if os.path.isdir(astrbot_app) and astrbot_app not in sys.path:
         sys.path.insert(0, astrbot_app)
 

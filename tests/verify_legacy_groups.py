@@ -32,7 +32,7 @@
    改成 false 则 ``bsk_debug`` 回来、``bsk_load_tools`` 依然在（它无害）。
 
 用法：
-    & 'D:\\AstrBot\\backend\\python\\python.exe' tests/verify_legacy_groups.py
+    & '<AstrBot Python 路径>' tests/verify_legacy_groups.py
 
 退出码：全部通过 0，有任何失败 1。
 """
@@ -53,7 +53,7 @@ for path in (PROJECT, HERE, str(PROJECT.parent)):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-_ASTRBOT_APP = os.environ.get("ASTRBOT_APP_PATH", r"D:\AstrBot\backend\app")
+_ASTRBOT_APP = os.environ.get("ASTRBOT_APP_PATH", "").strip()
 _ASTRBOT_ROOT = os.environ.get("ASTRBOT_ROOT", str(Path.home() / ".astrbot"))
 os.environ.setdefault("ASTRBOT_ROOT", _ASTRBOT_ROOT)
 

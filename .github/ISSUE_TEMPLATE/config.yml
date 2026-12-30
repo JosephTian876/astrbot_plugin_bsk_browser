@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 🔒 安全漏洞私密上报 / Report a Security Vulnerability
+    url: https://github.com/JosephTian876/astrbot_plugin_bsk_browser/security/advisories/new
+    about: 如涉及越权调用、上传/下载沙箱绕过等安全问题，欢迎通过 Private Security Advisory 私密反馈，避免在公开 Issue 暴露细节。

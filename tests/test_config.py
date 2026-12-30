@@ -130,7 +130,7 @@ class TestFullValidConfig(unittest.TestCase):
         raw = {
             "enabled": False,
             "bsk_path": r"C:\Users\me\.local\bin\bsk.exe",
-            "browser_instance_id": "c900a3da",
+            "browser_instance_id": "a0b1c2d3",
             "command_timeout_sec": 45.5,
             "max_sessions": 4,
             "admin_only": False,
@@ -143,7 +143,7 @@ class TestFullValidConfig(unittest.TestCase):
         s = parse_settings(raw)
         self.assertIs(s.enabled, False)
         self.assertEqual(s.bsk_path, raw["bsk_path"])
-        self.assertEqual(s.browser_instance_id, "c900a3da")
+        self.assertEqual(s.browser_instance_id, "a0b1c2d3")
         self.assertEqual(s.command_timeout_sec, 45.5)
         self.assertEqual(s.max_sessions, 4)
         self.assertIs(s.admin_only, False)
@@ -360,8 +360,8 @@ class TestStringFields(unittest.TestCase):
         self.assertEqual(parse_settings({"browser_instance_id": ""}).browser_instance_id, "")
         self.assertEqual(parse_settings({"browser_instance_id": "  "}).browser_instance_id, "")
         self.assertEqual(
-            parse_settings({"browser_instance_id": " c900a3da "}).browser_instance_id,
-            "c900a3da",
+            parse_settings({"browser_instance_id": " a0b1c2d3 "}).browser_instance_id,
+            "a0b1c2d3",
         )
 
     def test_screenshot_dir_empty_means_default(self) -> None:

@@ -76,7 +76,7 @@ def _ensure_paths() -> None:
         if path not in sys.path:
             sys.path.insert(0, path)
 
-    astrbot_app = os.environ.get("ASTRBOT_APP_PATH", r"D:\AstrBot\backend\app")
+    astrbot_app = os.environ.get("ASTRBOT_APP_PATH", "").strip()
     if os.path.isdir(astrbot_app) and astrbot_app not in sys.path:
         sys.path.insert(0, astrbot_app)
 
@@ -129,7 +129,7 @@ def make_plugin(config: dict):
     from astrbot_test_doubles import make_context
 
     # 显式指定浏览器，避免任何探测路径；假 service 也不会用到它。
-    full = {"browser_instance_id": "c900a3da", **config}
+    full = {"browser_instance_id": "a0b1c2d3", **config}
     plugin = BskBrowserPlugin(make_context(), config=full)
     fake = FakeService()
     plugin.service = fake

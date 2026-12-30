@@ -36,7 +36,7 @@ TESTS = PROJECT / "tests"
 if str(TESTS) not in sys.path:
     sys.path.insert(0, str(TESTS))
 
-ASTRBOT_APP = os.environ.get("ASTRBOT_APP_PATH", r"D:\AstrBot\backend\app")
+ASTRBOT_APP = os.environ.get("ASTRBOT_APP_PATH", "").strip()
 if os.path.isdir(ASTRBOT_APP):
     sys.path.insert(0, ASTRBOT_APP)
 

@@ -163,7 +163,7 @@ class _MockRunner:
             return BskResult(
                 ok=True,
                 exit_code=0,
-                data={"session_id": "abcd", "browser_instance_id": "c900a3da", "agent_window_id": 1},
+                data={"session_id": "abcd", "browser_instance_id": "a0b1c2d3", "agent_window_id": 1},
             )
         if call[:2] == ["cooperate", "sync"]:
             return BskResult(
@@ -448,7 +448,7 @@ class TestV040ServiceAndMainE2E(unittest.IsolatedAsyncioTestCase):
 
             settings = parse_settings(
                 {
-                    "browser_instance_id": "c900a3da",
+                    "browser_instance_id": "a0b1c2d3",
                     "enable_upload": True,
                     "enable_download": True,
                     "enable_video": True,
@@ -466,7 +466,7 @@ class TestV040ServiceAndMainE2E(unittest.IsolatedAsyncioTestCase):
                 "uptime_secs": 10,
                 "browsers": [
                     {
-                        "instance_id": "c900a3da",
+                        "instance_id": "a0b1c2d3",
                         "browser_name": "edge",
                         "extension_version": "0.7.1",
                         "extension_protocol_version": "2.1",
@@ -600,7 +600,7 @@ class TestV040ServiceAndMainE2E(unittest.IsolatedAsyncioTestCase):
                         "daemon": {"version": "0.7.1", "protocol_version": "2.1", "uptime_secs": 12},
                         "browsers": [
                             {
-                                "instance_id": "c900a3da",
+                                "instance_id": "a0b1c2d3",
                                 "name": "edge",
                                 "label": "Edge",
                                 "extension_version": "0.7.1",
@@ -671,13 +671,9 @@ class TestV040ServiceAndMainE2E(unittest.IsolatedAsyncioTestCase):
 
     def test_all_13_schemas_build_real_astrbot_function_tools(self) -> None:
         """验证全部 13 个静态工具 schema 都能通过真实 AstrBot FunctionTool 的 Pydantic 校验。"""
-        astrbot_paths = [
-            Path(r"E:\developworkdir\plugin-fleet\AstrBot"),
-            Path(r"D:\AstrBot\backend\app"),
-        ]
-        for p in astrbot_paths:
-            if p.is_dir() and str(p) not in sys.path:
-                sys.path.insert(0, str(p))
+        env_app = os.environ.get("ASTRBOT_APP_PATH", "").strip()
+        if env_app and Path(env_app).is_dir() and env_app not in sys.path:
+            sys.path.insert(0, env_app)
         try:
             from astrbot.core.agent.tool import FunctionTool
         except ImportError:

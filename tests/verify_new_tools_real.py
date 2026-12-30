@@ -10,7 +10,7 @@
 真机上"加载之后 bsk_debug 真的出现"由 ``verify_lazy_debug_real.py`` 单独验收。
 
 运行：
-    & 'D:\\AstrBot\\backend\\python\\python.exe' tests/verify_new_tools_real.py
+    & '<AstrBot Python 路径>' tests/verify_new_tools_real.py
 
 前置：插件已装到 ``~/.astrbot/data/plugins/``，bsk 与扩展已就绪。
 """
@@ -32,7 +32,7 @@ for path in (PROJECT, HERE):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-_ASTRBOT_APP = os.environ.get("ASTRBOT_APP_PATH", r"D:\AstrBot\backend\app")
+_ASTRBOT_APP = os.environ.get("ASTRBOT_APP_PATH", "").strip()
 _ASTRBOT_ROOT = os.environ.get("ASTRBOT_ROOT", str(Path.home() / ".astrbot"))
 os.environ.setdefault("ASTRBOT_ROOT", _ASTRBOT_ROOT)
 for path in (_ASTRBOT_APP, _ASTRBOT_ROOT):

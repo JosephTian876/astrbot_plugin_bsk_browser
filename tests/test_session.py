@@ -414,7 +414,7 @@ class FakeRunner:
             self.request_states[request_id] = "ready"
         return {
             "session_id": self._next_session_id(),
-            "browser_instance_id": "c900a3da",
+            "browser_instance_id": "a0b1c2d3",
             "agent_window_id": 42,
             "interaction": {
                 "borrow_confirmation": "prompt",
@@ -445,7 +445,7 @@ def make_settings(**overrides: Any) -> types.SimpleNamespace:
     values: dict[str, Any] = {
         "max_sessions": 8,
         "idle_release_sec": 240.0,
-        "browser_instance_id": "c900a3da",
+        "browser_instance_id": "a0b1c2d3",
         "command_timeout_sec": 60.0,
     }
     values.update(overrides)
@@ -1505,7 +1505,7 @@ class TestJournalIntegration(SessionTestCase):
         self.journal_path = Path(self._tmp.name) / "sessions.json"
         self.journal = SessionJournal(self.journal_path)
 
-    def make_record(self, session_id: str, window_id: int, browser: str = "c900a3da"):
+    def make_record(self, session_id: str, window_id: int, browser: str = "a0b1c2d3"):
         """往 journal 里塞一条"上一次进程留下的"记录。"""
         entry = self._JournalEntry(
             session_id=session_id,
@@ -3185,9 +3185,9 @@ class TestRecoverOrphansByRequest(TestJournalIntegration):
 
         这种记录靠 session_id 比对永远匹配不上 —— 它正是"start 超时"留下的形态。
         """
-        token = "1791240198465:95861217-0000-4000-8000-000000000001"
-        self.make_pending_record(token, state="ready")
-        self.runner.request_states[token] = "ready"
+        req_id = "1791240198465:95861217-0000-4000-8000-000000000001"
+        self.make_pending_record(req_id, state="ready")
+        self.runner.request_states[req_id] = "ready"
         manager = self.make_journal_manager()
 
         recovered = await manager.recover_orphans()
@@ -3195,7 +3195,7 @@ class TestRecoverOrphansByRequest(TestJournalIntegration):
         self.assertEqual(recovered, 1, "令牌轮应该把它算进清理数")
         cancels = self.runner.calls_for_request("--cancel")
         self.assertEqual(len(cancels), 1, f"应 cancel 一次：{self.runner.calls}")
-        self.assertEqual(self.runner.request_token_of(cancels[0]), token)
+        self.assertEqual(self.runner.request_token_of(cancels[0]), req_id)
         self.assertEqual(
             self.runner.calls_for("session stop"), [], "没有 session_id 就无从 stop"
         )
@@ -3206,8 +3206,8 @@ class TestRecoverOrphansByRequest(TestJournalIntegration):
 
     async def test_unknown_state_falls_through_to_legacy_path(self) -> None:
         """state="unknown"：daemon 说没见过这个请求 → 交给老路径（这里无可停，跳过）。"""
-        token = "1791240198465:95861217-0000-4000-8000-000000000002"
-        self.make_pending_record(token, state="")
+        req_id = "1791240198465:95861217-0000-4000-8000-000000000002"
+        self.make_pending_record(req_id, state="")
         # 不播种 request_states → 假 runner 会回 "unknown"
         manager = self.make_journal_manager()
 
@@ -3232,8 +3232,8 @@ class TestRecoverOrphansByRequest(TestJournalIntegration):
         ``_journal_clear()`` 清掉。若日后裁决改成"未决记录必须跨进程保留"，
         本用例的第三条断言应当随之反转。
         """
-        token = "1791240198465:95861217-0000-4000-8000-000000000003"
-        self.make_pending_record(token, state="ready")
+        req_id = "1791240198465:95861217-0000-4000-8000-000000000003"
+        self.make_pending_record(req_id, state="ready")
         self.runner.queue(
             "session request --help", ok(None, stdout=_REQUEST_HELP_TEXT)
         )
@@ -3252,9 +3252,9 @@ class TestRecoverOrphansByRequest(TestJournalIntegration):
 
     async def test_terminal_state_drops_record_without_cancel(self) -> None:
         """终态墓碑（closed）→ 窗口确定不在，直接删记录，不必再 cancel。"""
-        token = "1791240198465:95861217-0000-4000-8000-000000000004"
-        self.make_pending_record(token, state="closed")
-        self.runner.request_states[token] = "closed"
+        req_id = "1791240198465:95861217-0000-4000-8000-000000000004"
+        self.make_pending_record(req_id, state="closed")
+        self.runner.request_states[req_id] = "closed"
         manager = self.make_journal_manager()
 
         self.assertEqual(await manager.recover_orphans(), 0)
@@ -3268,8 +3268,8 @@ class TestRecoverOrphansByRequest(TestJournalIntegration):
         同时留下一条只有令牌的记录：老 bsk 下它**连问都不该问**（探测已判否），
         更不能去 cancel —— 老 bsk 根本不认识这个子命令。
         """
-        token = "1791240198465:95861217-0000-4000-8000-000000000005"
-        self.make_pending_record(token, state="ready")
+        req_id = "1791240198465:95861217-0000-4000-8000-000000000005"
+        self.make_pending_record(req_id, state="ready")
         self.make_record("abcd", 111)  # 老式记录：有 session_id，靠老路径停
         self.runner.request_protocol = False
         self.runner.queue(
@@ -3290,9 +3290,9 @@ class TestRecoverOrphansByRequest(TestJournalIntegration):
 
     async def test_same_token_cancelled_only_once_across_rounds(self) -> None:
         """cancel 确认后记录被删，下次启动不该再 cancel 一遍。"""
-        token = "1791240198465:95861217-0000-4000-8000-000000000006"
-        self.make_pending_record(token, state="ready")
-        self.runner.request_states[token] = "ready"
+        req_id = "1791240198465:95861217-0000-4000-8000-000000000006"
+        self.make_pending_record(req_id, state="ready")
+        self.runner.request_states[req_id] = "ready"
         manager = self.make_journal_manager()
 
         self.assertEqual(await manager.recover_orphans(), 1)
@@ -3302,18 +3302,18 @@ class TestRecoverOrphansByRequest(TestJournalIntegration):
 
     async def test_active_record_cancels_window_and_skips_session_stop(self) -> None:
         """已认领（active）的遗留请求：cancel 同样能关掉它，不必再按 id 停一次。"""
-        token = "1791240198465:95861217-0000-4000-8000-000000000007"
+        req_id = "1791240198465:95861217-0000-4000-8000-000000000007"
         entry = self._JournalEntry(
             session_id="abcd",
-            browser_instance_id="c900a3da",
+            browser_instance_id="a0b1c2d3",
             agent_window_id=111,
             created_at=self._time.time(),
             pid=self._os.getpid(),
-            request_id=token,
+            request_id=req_id,
             state="active",
         )
         self.journal.add(entry)
-        self.runner.request_states[token] = "active"
+        self.runner.request_states[req_id] = "active"
         manager = self.make_journal_manager()
 
         self.assertEqual(await manager.recover_orphans(), 1)

@@ -66,8 +66,8 @@ async def main() -> int:
     # ------------------------------------------------------------------
     print("\n--- 1. 只有 1 个浏览器：仍然免配置自动选中 ---")
     try:
-        picked = pick([browser("c900a3da")])
-        check("自动选中唯一浏览器", picked == "c900a3da", f"picked={picked!r}")
+        picked = pick([browser("a0b1c2d3")])
+        check("自动选中唯一浏览器", picked == "a0b1c2d3", f"picked={picked!r}")
     except Exception as exc:  # noqa: BLE001
         check("自动选中唯一浏览器", False, repr(exc))
 
@@ -77,7 +77,7 @@ async def main() -> int:
     print("\n--- 2. 多个浏览器且未配置：报可操作的歧义错误 ---")
     raised: BskBrowserAmbiguous | None = None
     try:
-        pick([browser("c900a3da", "edge"), browser("ab12cd34", "chrome")])
+        pick([browser("a0b1c2d3", "edge"), browser("ab12cd34", "chrome")])
         check("报出歧义错误", False, "没有抛异常（会退化成静默随机选）")
     except BskBrowserAmbiguous as exc:
         raised = exc
@@ -88,7 +88,7 @@ async def main() -> int:
     if raised is not None:
         text = raised.friendly
         print(f"      实际文案：\n{text}")
-        check("文案列出第 1 个 instance_id", "c900a3da" in text, "")
+        check("文案列出第 1 个 instance_id", "a0b1c2d3" in text, "")
         check("文案列出第 2 个 instance_id", "ab12cd34" in text, "")
         check(
             "文案告诉用户去改哪个配置项",
@@ -190,10 +190,10 @@ async def main() -> int:
     # ------------------------------------------------------------------
     print("\n--- 5. 边界情况 ---")
     try:
-        picked6 = pick([browser(""), browser("c900a3da")])
+        picked6 = pick([browser(""), browser("a0b1c2d3")])
         check(
             "空 instance_id 不计入歧义（仍自动选中唯一的有效实例）",
-            picked6 == "c900a3da",
+            picked6 == "a0b1c2d3",
             f"picked={picked6!r}",
         )
     except BskBrowserAmbiguous as exc:
@@ -204,10 +204,10 @@ async def main() -> int:
         )
 
     try:
-        picked7 = pick([browser("c900a3da"), browser("c900a3da")])
+        picked7 = pick([browser("a0b1c2d3"), browser("a0b1c2d3")])
         check(
             "重复 instance_id 去重后不算多个",
-            picked7 == "c900a3da",
+            picked7 == "a0b1c2d3",
             f"picked={picked7!r}",
         )
     except BskBrowserAmbiguous:

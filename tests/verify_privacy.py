@@ -187,7 +187,7 @@ INTENTIONAL = [
 ]
 
 
-def _selftest() -> None:
+def _selftest() -> bool:
     """自检：确认每条规则**确实能命中**对应样例，防止回归成假阴性。
 
     这是本文件最重要的一部分。历史教训：初版有两个叠加的 bug
@@ -291,8 +291,9 @@ def _selftest() -> None:
     print()
     if failed:
         print(f"自检失败：{sorted(set(failed))}")
-    else:
-        print("自检通过：所有模式都能命中对应样例")
+        return False
+    print("自检通过：所有模式都能命中对应样例")
+    return True
 
 
 def run_git(*args: str) -> str:
@@ -332,15 +333,15 @@ def scan_text(label: str, text: str) -> list[tuple[str, str, str, str]]:
 
 def main() -> int:
     if "--selftest" in sys.argv:
-        _selftest()
-        return 0
+        return 0 if _selftest() else 1
 
     with_history = "--history" in sys.argv
     # 自检先行：如果正则本身失效（假阴性），后面的"0 命中"毫无意义。
     print("=" * 74)
     print("先做扫描器自检")
     print("=" * 74)
-    _selftest()
+    if not _selftest():
+        return 1
     print()
 
     print("=" * 74)

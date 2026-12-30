@@ -610,7 +610,7 @@ class BskService(_V040ServiceMixin):
         """把实例渲染成一行"名称 + instance_id"，供错误文案使用。"""
         name = instance.display_name().strip() or "未命名浏览器"
         if instance.instance_id not in name:
-            # ``display_name()`` 在 label 为空时已经给出 "edge (c900a3da)"；
+            # ``display_name()`` 在 label 为空时已经给出 "edge (a0b1c2d3)"；
             # label 非空时只给 label，那样用户就看不到要填的值了，这里补上。
             name = f"{name} ({instance.instance_id})"
         if instance.unresponsive:

@@ -4,7 +4,7 @@
 框架打印出 ``Added llm tool: bsk_*`` 才算通过。
 
 用法（必须让 ``data.plugins`` 可被 import，模拟 AstrBot 的真实加载路径）：
-    $env:PYTHONPATH = "D:\\AstrBot\\backend\\app;C:\\Users\\<你>\\.astrbot;<本目录>"
+    $env:PYTHONPATH = "<AstrBot 目录>/backend/app;C:\\Users\\<你>\\.astrbot;<本目录>"
     python tests/verify_astrbot_contract.py
 
 注意：AstrBot 用 ``__import__("data.plugins.<插件目录>.main")`` 加载插件，
@@ -45,7 +45,7 @@ def _ensure_paths() -> None:
         if path not in sys.path:
             sys.path.insert(0, path)
 
-    astrbot_app = os.environ.get("ASTRBOT_APP_PATH", r"D:\AstrBot\backend\app")
+    astrbot_app = os.environ.get("ASTRBOT_APP_PATH", "").strip()
     if os.path.isdir(astrbot_app) and astrbot_app not in sys.path:
         sys.path.insert(0, astrbot_app)
 
@@ -86,7 +86,7 @@ def main() -> int:
         print(f"[ok]   astrbot 版本: {ver}")
     except Exception:
         check("import astrbot", False, traceback.format_exc())
-        print("[fail] 无法 import astrbot —— PYTHONPATH 是否包含 D:\\AstrBot\\backend\\app？")
+        print("[fail] 无法 import astrbot —— PYTHONPATH 是否包含 <AstrBot 目录>/backend/app？")
         return 1
 
     # --- 2. 按 AstrBot 的真实方式 import 插件 ---

@@ -1,0 +1,29 @@
+name: "🐛 Bug 反馈"
+description: 反馈浏览器控制、会话管理、截图或批处理中的异常问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎反馈！贴日志或截图前请顺手打码 Cookie、Token、真实 `instance_id` 与本机路径；如涉及安全漏洞可走 `SECURITY.md` 里的私密上报通道。
+  - type: textarea
+    id: description
+    attributes:
+      label: 遇到了什么问题？
+      placeholder: 简单说说现象和预期结果即可
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤（选填）
+      placeholder: 例如调用了哪个工具、传了什么参数
+  - type: input
+    id: environment
+    attributes:
+      label: 环境版本（选填）
+      placeholder: "例如：bsk_browser v0.7.0 / bsk 0.7.1 / Edge / Windows 11"
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志或报错（选填）
+      render: text

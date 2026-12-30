@@ -65,7 +65,7 @@ class RecordingRunner:
                 exit_code=0,
                 data={
                     "session_id": "mnaa",
-                    "browser_instance_id": "c900a3da",
+                    "browser_instance_id": "a0b1c2d3",
                     "agent_window_id": 5000,
                     "interaction": {},
                 },
@@ -74,7 +74,7 @@ class RecordingRunner:
 
 
 def live_entry(sid: str, wid: int | None) -> dict:
-    item: dict = {"session_id": sid, "browser_instance_id": "c900a3da"}
+    item: dict = {"session_id": sid, "browser_instance_id": "a0b1c2d3"}
     if wid is not None:
         item["agent_window_id"] = wid
     return item
@@ -84,7 +84,7 @@ def make_settings() -> types.SimpleNamespace:
     return types.SimpleNamespace(
         max_sessions=3,
         idle_release_sec=0,
-        browser_instance_id="c900a3da",
+        browser_instance_id="a0b1c2d3",
         command_timeout_sec=30.0,
         journal_path="",
     )
@@ -101,7 +101,7 @@ async def main() -> int:
     print("\n--- 1. 正常恢复：确认是自己的遗留会话，应当停掉 ---")
     with tempfile.TemporaryDirectory() as tmp:
         journal = SessionJournal(Path(tmp) / "s.json")
-        journal.add(JournalEntry("abcd", "c900a3da", 111, 1.0, 1234))
+        journal.add(JournalEntry("abcd", "a0b1c2d3", 111, 1.0, 1234))
         runner = RecordingRunner([live_entry("abcd", 111)])
         manager = SessionManager(runner, make_settings(), journal=journal)
 
@@ -118,7 +118,7 @@ async def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         journal = SessionJournal(Path(tmp) / "s.json")
         # 我们记录的 abcd 属于窗口 111（早已消失）
-        journal.add(JournalEntry("abcd", "c900a3da", 111, 1.0, 1234))
+        journal.add(JournalEntry("abcd", "a0b1c2d3", 111, 1.0, 1234))
         # daemon 里活着的 abcd 属于窗口 999 —— 是别的程序刚建的
         runner = RecordingRunner([live_entry("abcd", 999)])
         manager = SessionManager(runner, make_settings(), journal=journal)
@@ -139,7 +139,7 @@ async def main() -> int:
     print("\n--- 3. 常见情况：遗留会话早已自己消失 ---")
     with tempfile.TemporaryDirectory() as tmp:
         journal = SessionJournal(Path(tmp) / "s.json")
-        journal.add(JournalEntry("abcd", "c900a3da", 111, 1.0, 1234))
+        journal.add(JournalEntry("abcd", "a0b1c2d3", 111, 1.0, 1234))
         runner = RecordingRunner([])  # daemon 里什么都没有
         manager = SessionManager(runner, make_settings(), journal=journal)
 
@@ -153,7 +153,7 @@ async def main() -> int:
     print("\n--- 4. daemon 未提供窗口号 → 无法确认归属，宁可漏清不误停 ---")
     with tempfile.TemporaryDirectory() as tmp:
         journal = SessionJournal(Path(tmp) / "s.json")
-        journal.add(JournalEntry("abcd", "c900a3da", 111, 1.0, 1234))
+        journal.add(JournalEntry("abcd", "a0b1c2d3", 111, 1.0, 1234))
         runner = RecordingRunner([live_entry("abcd", None)])  # 缺 window_id
         manager = SessionManager(runner, make_settings(), journal=journal)
 
@@ -193,7 +193,7 @@ async def main() -> int:
 
     with tempfile.TemporaryDirectory() as tmp:
         journal = SessionJournal(Path(tmp) / "s.json")
-        journal.add(JournalEntry("abcd", "c900a3da", 111, 1.0, 1234))
+        journal.add(JournalEntry("abcd", "a0b1c2d3", 111, 1.0, 1234))
         runner = DeadRunner([])
         manager = SessionManager(runner, make_settings(), journal=journal)
 
