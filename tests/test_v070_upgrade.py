@@ -130,7 +130,7 @@ def _load_main_isolated():
     assert spec is not None and spec.loader is not None
     main_mod = importlib.util.module_from_spec(spec)
 
-    stub_modules = {
+    stub_modules: dict[str, types.ModuleType] = {
         "astrbot": astrbot_mod,
         "astrbot.api": api_mod,
         "astrbot.api.event": event_mod,
@@ -141,6 +141,40 @@ def _load_main_isolated():
         pkg_name: pkg_mod,
         f"{pkg_name}.main": main_mod,
     }
+    has_mcp = "mcp.types" in sys.modules
+    if not has_mcp and importlib.util.find_spec("mcp") is not None:
+        try:
+            has_mcp = importlib.util.find_spec("mcp.types") is not None
+        except ModuleNotFoundError:
+            has_mcp = False
+    if not has_mcp:
+        mcp_mod = types.ModuleType("mcp")
+        mcp_types_mod = types.ModuleType("mcp.types")
+
+        class _StubTextContent:
+            def __init__(self, *, type: str = "text", text: str = "") -> None:
+                self.type = type
+                self.text = text
+
+        class _StubImageContent:
+            def __init__(
+                self, *, type: str = "image", data: str = "", mimeType: str = ""
+            ) -> None:
+                self.type = type
+                self.data = data
+                self.mimeType = mimeType
+
+        class _StubCallToolResult:
+            def __init__(self, *, content: list[object]) -> None:
+                self.content = content
+
+        mcp_types_mod.TextContent = _StubTextContent  # type: ignore[attr-defined]
+        mcp_types_mod.ImageContent = _StubImageContent  # type: ignore[attr-defined]
+        mcp_types_mod.CallToolResult = _StubCallToolResult  # type: ignore[attr-defined]
+        mcp_mod.types = mcp_types_mod  # type: ignore[attr-defined]
+        stub_modules["mcp"] = mcp_mod
+        stub_modules["mcp.types"] = mcp_types_mod
+
     with patch.dict(sys.modules, stub_modules):
         spec.loader.exec_module(main_mod)
         yield main_mod, registry
