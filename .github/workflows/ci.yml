@@ -23,6 +23,8 @@ jobs:
     name: pytest & release gates (${{ matrix.os }} / py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
     strategy:
       fail-fast: false
       matrix:
